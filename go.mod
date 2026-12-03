@@ -3,6 +3,6 @@ module goob
 go 1.22
 
 require (
-	fyne.io/fyne/v2 v2.5.4
+	fyne.io/fyne/v2 v2.8.0
 	golang.org/x/sys v0.26.0
 )

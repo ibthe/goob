@@ -10,25 +10,27 @@ on:
 jobs:
   windows:
     runs-on: windows-latest
+    env:
+      CGO_ENABLED: '1'
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version: 'stable'
 
-      - name: Dependencies
+      - name: Build goob.exe
         shell: bash
         run: |
+          go version
+          gcc --version | head -1
           go mod tidy
-          go install fyne.io/fyne/v2/cmd/fyne@v2.5.4
-
-      - name: Build app
-        shell: pwsh
-        run: |
-          & "$(go env GOPATH)\bin\fyne.exe" package -os windows -icon icon.png -name goob -appID io.github.goob --release
-          New-Item -ItemType Directory -Force dist/goob | Out-Null
-          Move-Item goob.exe dist/goob/goob.exe
+          # иконка exe: ресурсный файл .syso подхватывается go build автоматически
+          go install github.com/akavel/rsrc@v0.10.2
+          export PATH="$PATH:$(cygpath "$(go env GOPATH)")/bin"
+          rsrc -arch amd64 -ico icon.ico -o rsrc_windows_amd64.syso
+          mkdir -p dist/goob
+          go build -ldflags "-H=windowsgui -s -w" -o dist/goob/goob.exe .
 
       - name: Fetch winws (zapret)
         shell: bash

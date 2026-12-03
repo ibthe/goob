@@ -10,6 +10,8 @@ on:
 jobs:
   macos:
     runs-on: macos-latest
+    env:
+      CGO_ENABLED: '1'
     steps:
       - uses: actions/checkout@v4
 
@@ -17,25 +19,48 @@ jobs:
         with:
           go-version: 'stable'
 
-      - name: Dependencies
+      - name: Prepare
         run: |
-          go mod tidy
           go version
-          # внешняя линковка гарантирует LC_UUID, который требует новая macOS
-          go install -ldflags=-linkmode=external fyne.io/fyne/v2/cmd/fyne@v2.5.4 || go install fyne.io/fyne/v2/cmd/fyne@v2.5.4
-          "$(go env GOPATH)/bin/fyne" --help > /dev/null 2>&1 || true
+          go mod tidy
           git clone --depth 1 https://github.com/hufrea/byedpi
+          # иконка приложения .icns
+          mkdir icon.iconset
+          for s in 16 32 128 256 512; do
+            sips -z $s $s icon.png --out icon.iconset/icon_${s}x${s}.png
+            sips -z $((s*2)) $((s*2)) icon.png --out icon.iconset/icon_${s}x${s}@2x.png
+          done
+          iconutil -c icns icon.iconset -o goob.icns
 
       - name: Build goob.app (arm64 + amd64)
         run: |
-          export PATH="$PATH:$(go env GOPATH)/bin"
           for arch in arm64 amd64; do
             cc_arch=$([ "$arch" = amd64 ] && echo x86_64 || echo arm64)
             rm -rf goob.app
-            CGO_ENABLED=1 GOARCH=$arch fyne package -os darwin -icon icon.png -name goob -appID io.github.goob --release
+            mkdir -p goob.app/Contents/MacOS goob.app/Contents/Resources
+            GOOS=darwin GOARCH=$arch go build -ldflags "-s -w" -o goob.app/Contents/MacOS/goob .
             make -C byedpi clean || true
             make -C byedpi CC="clang -arch $cc_arch"
             cp byedpi/ciadpi goob.app/Contents/MacOS/ciadpi
+            cp goob.icns goob.app/Contents/Resources/goob.icns
+            cat > goob.app/Contents/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>goob</string>
+            <key>CFBundleDisplayName</key><string>goob</string>
+            <key>CFBundleIdentifier</key><string>io.github.goob</string>
+            <key>CFBundleExecutable</key><string>goob</string>
+            <key>CFBundleIconFile</key><string>goob</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>0.1.0</string>
+            <key>CFBundleVersion</key><string>1</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
             chmod +x goob.app/Contents/MacOS/*
             codesign --force --deep --sign - goob.app
             ditto -c -k --keepParent goob.app goob-macos-$arch.zip

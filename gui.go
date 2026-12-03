@@ -91,7 +91,7 @@ func main() {
 		}
 		text := strings.Join(lines, "\n")
 		logMu.Unlock()
-		logEntry.SetText(text)
+		fyne.Do(func() { logEntry.SetText(text) })
 	}
 	logBox := container.NewGridWrap(fyne.NewSize(420, 200), logEntry)
 
@@ -111,7 +111,7 @@ func main() {
 	quit := func() {
 		go func() {
 			eng.Stop()
-			a.Quit()
+			fyne.Do(a.Quit)
 		}()
 	}
 
@@ -175,8 +175,10 @@ func main() {
 		setChecks(s.Checks)
 	}
 	eng.OnState = func(s State) {
-		render(s)
-		refreshTray(s)
+		fyne.Do(func() {
+			render(s)
+			refreshTray(s)
+		})
 	}
 
 	// ---- Настройки ----
@@ -238,12 +240,12 @@ func main() {
 
 	refreshTray(State{})
 	if autostart {
-		eng.SpeedURL = strings.TrimSpace(prefs.String("speedURL"))
-		eng.Start(false)
 		w.Show()
 		go func() {
 			time.Sleep(400 * time.Millisecond)
-			w.Hide()
+			fyne.Do(w.Hide)
+			eng.SpeedURL = strings.TrimSpace(prefs.String("speedURL"))
+			eng.Start(false)
 		}()
 	} else {
 		w.Show()
