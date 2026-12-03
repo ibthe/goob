@@ -46,7 +46,8 @@ jobs:
           path: goob-windows.zip
 
   macos:
-    runs-on: macos-latest
+    # Apple Silicon (arm64) runner; Intel runners (macos-13) are not used
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
@@ -54,25 +55,22 @@ jobs:
         with:
           go-version: '1.22'
 
-      - name: Build goob and ciadpi (arm64 + amd64)
+      - name: Build goob and ciadpi (arm64)
         run: |
           git clone --depth 1 https://github.com/hufrea/byedpi
-          for arch in arm64 amd64; do
-            cc_arch=$([ "$arch" = amd64 ] && echo x86_64 || echo arm64)
-            mkdir -p dist-$arch
-            GOOS=darwin GOARCH=$arch go build -o dist-$arch/goob .
-            make -C byedpi clean || true
-            make -C byedpi CC="clang -arch $cc_arch"
-            cp byedpi/ciadpi dist-$arch/
-            chmod +x dist-$arch/*
-            (cd dist-$arch && zip -r ../goob-macos-$arch.zip .)
-          done
+          mkdir -p dist-arm64
+          GOOS=darwin GOARCH=arm64 go build -o dist-arm64/goob .
+          make -C byedpi clean || true
+          make -C byedpi CC="clang -arch arm64"
+          cp byedpi/ciadpi dist-arm64/
+          chmod +x dist-arm64/*
+          (cd dist-arm64 && zip -r ../goob-macos-arm64.zip .)
           ls -la
 
       - uses: actions/upload-artifact@v4
         with:
           name: goob-macos
-          path: goob-macos-*.zip
+          path: goob-macos-arm64.zip
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
