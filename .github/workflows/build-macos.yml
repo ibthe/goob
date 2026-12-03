@@ -15,12 +15,15 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version: 'stable'
 
       - name: Dependencies
         run: |
           go mod tidy
-          go install fyne.io/fyne/v2/cmd/fyne@v2.5.4
+          go version
+          # внешняя линковка гарантирует LC_UUID, который требует новая macOS
+          go install -ldflags=-linkmode=external fyne.io/fyne/v2/cmd/fyne@v2.5.4 || go install fyne.io/fyne/v2/cmd/fyne@v2.5.4
+          "$(go env GOPATH)/bin/fyne" --help > /dev/null 2>&1 || true
           git clone --depth 1 https://github.com/hufrea/byedpi
 
       - name: Build goob.app (arm64 + amd64)
