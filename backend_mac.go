@@ -309,32 +309,29 @@ func enableMacProxies() error {
 
 func (macBackend) Enable() error { return enableMacProxies() }
 
-func (macBackend) Disable() { disableMacProxies() }
+func (macBackend) Disable() error { return disableMacProxies() }
 
-func disableMacProxies() {
-	frontMu.Lock()
-	if front != nil {
-		front.stop()
-		front = nil
-	}
-	frontMu.Unlock()
-
+func disableMacProxies() error {
 	savedStateMu.Lock()
 	st := savedState
 	savedStateMu.Unlock()
 	if st == nil {
 		previous, found, err := loadProxySnapshot()
-		if err == nil && found {
+		if err != nil {
+			return fmt.Errorf("не удалось прочитать снимок системного прокси: %w", err)
+		}
+		if found {
 			st = previous
 		}
 	}
 
 	current := snapshotProxies()
 	if len(current) == 0 {
-		// networksetup may be temporarily unavailable (e.g. network service
-		// enumeration failed). Keep the durable snapshot for the next retry.
-		return
+		// If networksetup cannot enumerate services, do not stop ciadpi or
+		// the front proxy: macOS may still be routing user traffic through it.
+		return errors.New("не удалось проверить сетевые службы macOS для восстановления прокси")
 	}
+
 	var cmds [][]string
 	if st != nil {
 		cmds = proxyRestoreOwnedCmds(st, current)
@@ -344,19 +341,36 @@ func disableMacProxies() {
 		cmds = proxyDisableOwnedCmds(current)
 	}
 	if err := runNet(cmds); err != nil {
-		// Keep the snapshot for the next launch if the user cancels the
-		// administrator prompt or a networksetup command fails.
+		// Keep both the front proxy and the ciadpi process alive. If the user
+		// cancels the administrator prompt, the active system proxy must not
+		// become a dead localhost address. The snapshot is kept for retry.
 		savedStateMu.Lock()
 		savedState = st
 		savedStateMu.Unlock()
-		return
+		return fmt.Errorf("не удалось восстановить системные настройки прокси: %w", err)
 	}
+
+	// Only stop the local listener after system proxy settings have been
+	// restored (or the user has manually redirected them elsewhere).
+	frontMu.Lock()
+	if front != nil {
+		front.stop()
+		front = nil
+	}
+	frontMu.Unlock()
+
 	if st != nil {
-		_ = removeProxySnapshot()
+		if err := removeProxySnapshot(); err != nil {
+			savedStateMu.Lock()
+			savedState = st
+			savedStateMu.Unlock()
+			return fmt.Errorf("прокси восстановлен, но не удалось удалить снимок настроек: %w", err)
+		}
 	}
 	savedStateMu.Lock()
 	savedState = nil
 	savedStateMu.Unlock()
+	return nil
 }
 
 // Recheck проверяет, что приложения действительно ходят через goob, а не
