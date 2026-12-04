@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // ---------- macOS: byedpi (ciadpi) как локальный SOCKS5 + системный прокси ----------
@@ -88,10 +89,43 @@ func (macBackend) Strategies() []Strategy {
 	}
 	add("--tlsrec", "1+s")
 	add("--tlsrec", "3+s")
+	// Дополнительные TCP-профили, составленные по результатам анализа
+	// стратегии ByeByeDPI. Берём только опции, доступные в macOS-сборке
+	// ciadpi; FAKE_SUPPORT- и Linux-only опции сюда не попадают.
+	extra := [][]string{
+		{"--disorder", "1", "--disorder", "3:5:3+s", "--tlsrec", "1+s"},
+		{"--disoob", "2", "--split", "4", "--split", "3+s", "--tlsrec", "3+s"},
+		{"--oob", "1", "--auto", "torst,redirect,ssl_err,conn", "--split", "1", "--split", "5+s", "--split", "10+s", "--split", "15+s", "--split", "20+s", "--tlsrec", "1+s"},
+		{"--disorder", "1", "--disoob", "2", "--split", "5", "--oob", "1+s", "--disorder", "3+s", "--split", "6+s", "--disorder", "9+s"},
+		{"--disorder", "1", "--split", "1+s", "--disorder", "3+s", "--split", "6+s", "--disorder", "9+s", "--split", "12+s", "--disorder", "15+s"},
+		{"--split", "1+s", "--split", "3+s", "--split", "6+s", "--split", "9+s", "--split", "12+s", "--split", "15+s", "--split", "20+s"},
+		{"--split", "4+s", "--tlsrec", "9+s"},
+		{"--oob", "1", "--tlsrec", "1+s", "--split", "1+s", "--disorder", "3+s"},
+		{"--oob", "2", "--disorder", "6+s", "--disoob", "5+hm"},
+		{"--split", "5+s", "--split", "35+s", "--tlsminor", "3"},
+		{"--oob", "1+s", "--disorder", "3+s"},
+		{"--oob", "1", "--split", "4", "--split", "6"},
+		{"--disoob", "1", "--tlsrec", "25+s"},
+	}
+	seen := make(map[string]bool, len(out)+len(extra))
+	for _, st := range out {
+		seen[strings.Join(st.Args, "\x00")] = true
+	}
+	for _, args := range extra {
+		key := strings.Join(args, "\x00")
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		add(args...)
+	}
 	return out
 }
 
-func (macBackend) Parallel() int { return 4 } // у каждого слота свой порт
+// Не запускаем сразу много вариантов: один и тот же канал и одни и те же
+// тестовые узлы иначе получают конкурирующие потоки и дают нестабильные
+// таймауты. Два процесса сохраняют приемлемую скорость подбора.
+func (macBackend) Parallel() int { return 2 }
 
 func (macBackend) Start(s Strategy, slot int) (*exec.Cmd, *url.URL, error) {
 	exe := filepath.Join(binDir(), "ciadpi")
@@ -121,10 +155,32 @@ func (macBackend) Start(s Strategy, slot int) (*exec.Cmd, *url.URL, error) {
 			// локальный фронтенд именно на порт этого процесса.
 			setActivePort(port)
 		}
-		u, _ := url.Parse("socks5://" + net.JoinHostPort(macHost, port))
+		addr := net.JoinHostPort(macHost, port)
+		if !waitForListener(addr, 1500*time.Millisecond) {
+			kill(cmd)
+			return nil, nil, fmt.Errorf("ciadpi запустился, но не открыл SOCKS-порт %s", addr)
+		}
+		u, _ := url.Parse("socks5://" + addr)
 		return cmd, u, nil
 	}
 	return nil, nil, fmt.Errorf("не удалось запустить ciadpi: все выбранные локальные порты заняты (последняя ошибка: %v)", lastErr)
+}
+
+
+// waitForListener confirms that the child actually bound its requested port.
+// A live process alone is insufficient: ciadpi may still be starting or may
+// have failed asynchronously while its parent remains alive.
+func waitForListener(addr string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if portListening(addr) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func macServices() []string {
