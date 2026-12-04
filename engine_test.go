@@ -209,7 +209,7 @@ func TestCheckTargetAllowsOnlyKnownImage404(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/jpeg")
 		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte("not found"))
+		_, _ = w.Write([]byte{0xff, 0xd8, 0xff, 0x00})
 	}))
 	defer srv.Close()
 
@@ -218,6 +218,15 @@ func TestCheckTargetAllowsOnlyKnownImage404(t *testing.T) {
 	}
 	if err := checkTarget(srv.Client(), target{URL: srv.URL, NotFoundContentType: "image/"}); err != nil {
 		t.Fatalf("ожидаемый 404 image/* должен подтверждать доступность CDN: %v", err)
+	}
+	fakeImage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("HTML provider block page"))
+	}))
+	defer fakeImage.Close()
+	if err := checkTarget(fakeImage.Client(), target{URL: fakeImage.URL, NotFoundContentType: "image/jpeg"}); err == nil {
+		t.Fatal("404 с image/jpeg, но HTML-телом не должен считаться доступностью CDN")
 	}
 }
 
