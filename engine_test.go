@@ -238,7 +238,7 @@ func TestCheckWebSocketHandshake(t *testing.T) {
 		if err != nil {
 			return
 		}
-		_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: %s\\r\\n\\r\\n", websocketAccept(r.Header.Get("Sec-WebSocket-Key")))
+		_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", websocketAccept(r.Header.Get("Sec-WebSocket-Key")))
 		_ = rw.Flush()
 		_ = conn.Close()
 	}))
