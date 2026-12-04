@@ -85,6 +85,7 @@ type Engine struct {
 	stop     chan struct{}
 	done     chan struct{}
 	startErr string
+	stopErr  error // прокси не восстановлен; требуется повторная попытка Disable()
 }
 
 func NewEngine(b backend) *Engine { return &Engine{b: b, MinSpeed: 500} }
@@ -115,6 +116,15 @@ func (e *Engine) Running() bool {
 	return e.running
 }
 
+// NeedsCleanup сообщает, что предыдущая остановка не смогла восстановить
+// системные настройки прокси. В этом состоянии повторная кнопка должна
+// повторить остановку, а не запускать новый движок поверх старого.
+func (e *Engine) NeedsCleanup() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.stopErr != nil
+}
+
 func (e *Engine) stopped() bool {
 	select {
 	case <-e.stop:
@@ -140,6 +150,12 @@ func (e *Engine) Start(force bool) {
 		e.mu.Unlock()
 		return
 	}
+	if e.stopErr != nil {
+		err := e.stopErr
+		e.mu.Unlock()
+		e.set(State{Phase: PhaseError, Message: "Сначала восстановите системные настройки прокси: " + err.Error()})
+		return
+	}
 	e.running = true
 	e.stop = make(chan struct{})
 	e.done = make(chan struct{})
@@ -150,11 +166,25 @@ func (e *Engine) Start(force bool) {
 // Stop останавливает работу и ждёт завершения. Ожидание ограничено: подбор
 // может сидеть в сетевом запросе или в запросе пароля администратора, и
 // вешать интерфейс на минуты нельзя.
-func (e *Engine) Stop() {
+func (e *Engine) Stop() error {
 	e.mu.Lock()
 	if !e.running {
+		prior := e.stopErr
 		e.mu.Unlock()
-		return
+		if prior == nil {
+			return nil
+		}
+		if err := e.b.Disable(); err != nil {
+			wrapped := fmt.Errorf("не удалось восстановить системные настройки прокси: %w", err)
+			e.set(State{Phase: PhaseError, Message: wrapped.Error()})
+			return wrapped
+		}
+		killAll()
+		e.mu.Lock()
+		e.stopErr = nil
+		e.mu.Unlock()
+		e.set(State{Phase: PhaseOff})
+		return nil
 	}
 	select {
 	case <-e.stop:
@@ -163,11 +193,18 @@ func (e *Engine) Stop() {
 	}
 	done := e.done
 	e.mu.Unlock()
+
 	select {
 	case <-done:
 	case <-time.After(6 * time.Second):
-		e.logf("Остановка затянулась: жду завершения фоновых операций")
+		err := errors.New("остановка ещё не завершена; повторите попытку после завершения операции macOS")
+		e.logf("%v", err)
+		return err
 	}
+	e.mu.Lock()
+	err := e.stopErr
+	e.mu.Unlock()
+	return err
 }
 
 func countOK(cs []Check) int {
@@ -233,8 +270,35 @@ func (e *Engine) working(r result) bool {
 }
 
 func (e *Engine) run(force bool) {
+	backendEnabled := false
+	var disableErr error
+	disableBackend := func() error {
+		if !backendEnabled {
+			return nil
+		}
+		disableErr = e.b.Disable()
+		if disableErr == nil {
+			backendEnabled = false
+		}
+		return disableErr
+	}
 	defer func() {
-		e.b.Disable()
+		if backendEnabled && disableErr == nil {
+			disableBackend()
+		}
+		if disableErr != nil {
+			wrapped := fmt.Errorf("не удалось восстановить системные настройки прокси: %w", disableErr)
+			e.logf("%v", wrapped)
+			e.mu.Lock()
+			e.stopErr = wrapped
+			e.mu.Unlock()
+			e.set(State{Phase: PhaseError, Message: wrapped.Error()})
+		} else {
+			killAll()
+			e.mu.Lock()
+			e.stopErr = nil
+			e.mu.Unlock()
+		}
 		e.mu.Lock()
 		e.running = false
 		e.mu.Unlock()
@@ -284,18 +348,16 @@ func (e *Engine) run(force bool) {
 			e.set(State{Phase: PhaseError, Message: "Не удалось запустить: " + err.Error()})
 			return
 		}
+		// Enable может частично изменить настройки даже при ошибке.
+		// Оставляем процесс живым до завершения безопасного восстановления.
+		backendEnabled = true
 		if err := e.b.Enable(); err != nil {
-			// Раньше это только писалось в журнал, а интерфейс показывал
-			// «Работает». Если обход не применён к трафику, это ошибка.
-			kill(cmd)
 			e.logf("Не удалось применить обход: %v", err)
 			e.set(State{Phase: PhaseError, Checks: checks,
 				Message: "Обход найден, но не применяется: " + err.Error()})
 			return
 		}
 		if err := e.b.Recheck(); err != nil {
-			kill(cmd)
-			e.b.Disable()
 			e.logf("Проверка применения обхода не прошла: %v", err)
 			e.set(State{Phase: PhaseError, Checks: checks,
 				Message: "Обход не применяется: " + err.Error()})
@@ -307,8 +369,6 @@ func (e *Engine) run(force bool) {
 		if addr := e.b.ProxyAddr(); addr != "" {
 			systemProxy, parseErr := url.Parse("http://" + addr)
 			if parseErr != nil {
-				kill(cmd)
-				e.b.Disable()
 				e.set(State{Phase: PhaseError, Checks: checks,
 					Message: "Не удалось проверить системный прокси: " + parseErr.Error()})
 				return
@@ -325,8 +385,12 @@ func (e *Engine) run(force bool) {
 			sp, measured = speed(proxy, e.SpeedURL), true
 		}
 		if !e.working(result{checks: checks, speed: sp, speedMeasured: measured}) {
+			if err := disableBackend(); err != nil {
+				e.set(State{Phase: PhaseError, Checks: checks,
+					Message: "Не удалось восстановить системные настройки после неудачной стратегии: " + err.Error()})
+				return
+			}
 			kill(cmd)
-			e.b.Disable()
 			e.logf("После запуска обход не работает (%d из %d). Продолжаю подбор.",
 				countOK(checks), len(checks))
 			cache = ""
@@ -347,7 +411,6 @@ func (e *Engine) run(force bool) {
 			select {
 			case <-e.stop:
 				tick.Stop()
-				kill(cmd)
 				e.set(State{Phase: PhaseOff})
 				return
 			case <-tick.C:
@@ -369,8 +432,12 @@ func (e *Engine) run(force bool) {
 			}
 		}
 		tick.Stop()
+		if err := disableBackend(); err != nil {
+			e.set(State{Phase: PhaseError, Checks: checks,
+				Message: "Не удалось восстановить системные настройки прокси: " + err.Error()})
+			return
+		}
 		kill(cmd)
-		e.b.Disable()
 		cache = ""
 		clearCache()
 		if !e.sleep(time.Second) {
