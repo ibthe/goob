@@ -633,13 +633,22 @@ func (f *frontServer) handleHTTP(c net.Conn, br *bufio.Reader) {
 		writeProxyError(c, http.StatusBadRequest, "invalid proxy request")
 		return
 	}
-	defer req.Body.Close()
+	if req.Body != nil {
+		defer req.Body.Close()
+	}
 
 	isConnect := strings.EqualFold(req.Method, http.MethodConnect)
 	var host string
 	var port int
 	if isConnect {
-		host, port, err = parseProxyAuthority(req.Host, "443")
+		authority := req.Host
+		if authority == "" && req.URL != nil {
+			authority = req.URL.Host
+		}
+		if authority == "" {
+			authority = req.RequestURI
+		}
+		host, port, err = parseProxyAuthority(authority, "443")
 	} else {
 		if req.URL == nil || (req.URL.Scheme != "" && !strings.EqualFold(req.URL.Scheme, "http")) {
 			writeProxyError(c, http.StatusBadRequest, "only HTTP requests and CONNECT are supported")
@@ -650,6 +659,9 @@ func (f *frontServer) handleHTTP(c net.Conn, br *bufio.Reader) {
 			authority = req.Host
 		}
 		host, port, err = parseProxyAuthority(authority, "80")
+		if req.Host == "" {
+			req.Host = authority
+		}
 	}
 	if err != nil {
 		writeProxyError(c, http.StatusBadRequest, err.Error())
@@ -700,15 +712,15 @@ func (f *frontServer) handleHTTP(c net.Conn, br *bufio.Reader) {
 
 func (f *frontServer) relay(c net.Conn, clientReader io.Reader, up net.Conn) {
 	done := make(chan struct{}, 2)
-	cp := func(dst, src net.Conn, reader io.Reader) {
+	cp := func(dst net.Conn, reader io.Reader) {
 		_, _ = io.Copy(dst, reader)
 		if t, ok := dst.(*net.TCPConn); ok {
 			_ = t.CloseWrite()
 		}
 		done <- struct{}{}
 	}
-	go cp(up, c, clientReader)
-	go cp(c, up, up)
+	go cp(up, clientReader)
+	go cp(c, up)
 	<-done
 	<-done
 }
