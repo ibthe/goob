@@ -239,7 +239,7 @@ API; it has **not** been run on Windows or macOS from this environment.
 | C2 | `PhaseOn` only after re-probe of the real start | fixed (`engine.go`) |
 | C3 | Discord ports `19294-19344,50000-50099` | fixed (`backend_win.go`) |
 | C4 | deterministic `zapret-winws/` copy + file assertions | fixed (`build-windows.yml`) |
-| C5 | proxy snapshot/restore, no blind `…state off` | fixed: durable user-private snapshot and restore only settings still pointing to goob after crash/quit (`backend_mac.go`, `proxy_state.go`) |
+| C5 | proxy snapshot/restore, no blind `…state off` | fixed: durable user-private snapshot and restore only settings still pointing to goob after crash/quit; best-effort crash cleanup keeps snapshot if networksetup cannot restore without admin (`backend_mac.go`, `proxy_state.go`) |
 | C6 | only own PIDs killed (`taskkill -IM` / `pkill` gone) | fixed (`backend.go`, `backend_*.go`) |
 | C7 | bounded `Stop()`, cleanup never prompts for a password | fixed (`engine.go`, `backend_mac.go`) |
 | H1 | HTTP status + marker checks | fixed (`engine.go`) |
