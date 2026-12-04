@@ -60,7 +60,7 @@ type target struct {
 
 var targets = []target{
 	{"YouTube", "https://www.youtube.com", true, "", "", false},
-	{"YouTube (картинки)", "https://i.ytimg.com", false, "", "image/", false},
+	{"YouTube (картинки)", "https://i.ytimg.com", false, "", "image/jpeg", false},
 	{"Discord", "https://discord.com", false, "", "", false},
 	{"Discord (gateway)", "https://gateway.discord.gg/?v=10&encoding=json", true, "", "", true},
 	{"Telegram Web", "https://web.telegram.org", false, "", "", false},
@@ -541,7 +541,15 @@ func checkTarget(client *http.Client, t target) error {
 	// страницу-предупреждение. Раньше любой ответ считался успехом.
 	if resp.StatusCode == http.StatusNotFound && t.NotFoundContentType != "" &&
 		strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), strings.ToLower(t.NotFoundContentType)) {
-		return nil
+		// YouTube's missing-thumbnail response is a real placeholder JPEG even
+		// though its status is 404. Require the JPEG magic bytes as well, so a
+		// provider's HTML/block page with a forged image content type is rejected.
+		var signature [3]byte
+		if _, err := io.ReadFull(resp.Body, signature[:]); err == nil &&
+			signature == [3]byte{0xff, 0xd8, 0xff} {
+			return nil
+		}
+		return errors.New("HTTP 404: ответ не является JPEG-заглушкой CDN")
 	}
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
