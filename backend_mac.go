@@ -94,7 +94,7 @@ func (macBackend) Strategies() []Strategy {
 	// ciadpi; FAKE_SUPPORT- и Linux-only опции сюда не попадают.
 	extra := [][]string{
 		{"--disorder", "1", "--disorder", "3:5:3+s", "--tlsrec", "1+s"},
-		{"--disoob", "2", "--split", "3+s", "--split", "4", "--tlsrec", "3+s"},
+		{"--disoob", "2", "--split", "4", "--split", "3+s", "--tlsrec", "3+s"},
 		{"--oob", "1", "--auto", "torst,redirect,ssl_err,conn", "--split", "1", "--split", "5+s", "--split", "10+s", "--split", "15+s", "--split", "20+s", "--tlsrec", "1+s"},
 		{"--disorder", "1", "--disoob", "2", "--split", "5", "--oob", "1+s", "--disorder", "3+s", "--split", "6+s", "--disorder", "9+s"},
 		{"--disorder", "1", "--split", "1+s", "--disorder", "3+s", "--split", "6+s", "--disorder", "9+s", "--split", "12+s", "--disorder", "15+s"},
