@@ -46,13 +46,13 @@ The new profiles are not claimed to be universally effective. A DPI strategy is 
 
 | Source feature | Why it is not a safe direct port to goob/macOS |
 |---|---|
-| `--fake` / `--fake-sni` profiles | In upstream ciadpi these options are guarded by `FAKE_SUPPORT`. The current macOS workflow builds with the upstream Makefile without defining that macro. |
+| `--fake` / `--fake-sni` profiles | In upstream ciadpi these options are guarded by `FAKE_SUPPORT`, which the Makefile does not enable. More importantly, the `send_fake()` implementation exists only in the Linux `vmsplice/splice` block and the Windows `TransmitFile` block; there is no Darwin implementation. Defining `FAKE_SUPPORT` for macOS alone would therefore not produce a usable fake-packet path. A separate BSD/macOS implementation and real-network validation would be required. |
 | `--md5sig` | Upstream exposes this only under `__linux__`; it is not a macOS option. |
 | `--udp-fake` | The Android app has a VPN/tunnel path. goob's local front server currently supports SOCKS5 CONNECT for TCP and does not implement SOCKS5 UDP ASSOCIATE, so UDP-only options would not help the traffic path currently configured by goob. |
 | Android VPN service, JNI lifecycle, Android preferences and `hev-socks5-tunnel` | These rely on Android platform APIs and a different traffic-routing architecture. |
 | All 60 strategy lines verbatim | Several depend on compile-time or platform-specific flags, and some legacy option values do not match the current upstream help text. The macOS build must be validated against the ciadpi binary it actually ships. |
 
-The upstream current `main.c` documents the compile-time guards and option availability. The upstream Makefile does not define `FAKE_SUPPORT` by default. The macOS build in goob uses that Makefile without adding the missing define. This is why fake-packet and Linux-only profiles were excluded. The macOS workflow is pinned to upstream ciadpi commit `97bdf6b4735ae0d004bed76aee4af0372cd55ab7` so the shipped parser and strategy assumptions do not silently drift with `main`.
+The pinned upstream `main.c` documents the compile-time guards and option availability; `desync.c` shows that `send_fake()` is implemented only for Linux (`vmsplice/splice`) and Windows (`TransmitFile`). The upstream Makefile does not define `FAKE_SUPPORT` by default, and the current macOS build uses it unchanged. This is why fake-packet profiles and Linux-only `--md5sig` were excluded. The macOS workflow is pinned to upstream ciadpi commit `97bdf6b4735ae0d004bed76aee4af0372cd55ab7` so the shipped parser and strategy assumptions do not silently drift with `main`.
 
 The archive's `TestService.kt` runs strategies sequentially, saves results to an atomic JSON file and records whether the prior run was interrupted. goob already has a single automatic selection loop plus a rotated diagnostic log, so a second independent user-facing strategy-test service was not copied; the valuable parts (bounded choices, clear failures and crash diagnostics) were adapted into the existing engine.
 
