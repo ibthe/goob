@@ -20,7 +20,7 @@ func (unsupportedBackend) ProxyAddr() string      { return "" }
 func (unsupportedBackend) Strategies() []Strategy { return nil }
 func (unsupportedBackend) Parallel() int          { return 1 }
 func (unsupportedBackend) Enable() error          { return errUnsupported }
-func (unsupportedBackend) Disable()               {}
+func (unsupportedBackend) Disable() error          { return nil }
 func (unsupportedBackend) Recheck() error         { return errUnsupported }
 func (unsupportedBackend) Cleanup()               {}
 
