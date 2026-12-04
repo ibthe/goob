@@ -381,6 +381,18 @@ func newClient(proxy *url.URL, timeout time.Duration) *http.Client {
 	if proxy == nil {
 		return newHTTPClient("", timeout)
 	}
+	if strings.EqualFold(proxy.Scheme, "http") {
+		// Validate the actual macOS system-proxy protocol (HTTP CONNECT /
+		// absolute-form), not only ciadpi's private SOCKS listener.
+		tr := &http.Transport{
+			Proxy:                 http.ProxyURL(proxy),
+			DialContext:           (&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   min(timeout, 8*time.Second),
+			ResponseHeaderTimeout: timeout,
+			ExpectContinueTimeout: time.Second,
+		}
+		return &http.Client{Transport: tr, Timeout: timeout}
+	}
 	return newHTTPClient(proxy.Host, timeout)
 }
 
