@@ -1,4 +1,20 @@
+# сборки
 dist/
 *.exe
 *.zip
 *.app
+*.icns
+*.tgz
+rsrc_*.syso
+
+# временные файлы macOS и IDE
+.DS_Store
+*.swp
+
+# скачанные исходники движков и их артефакты
+byedpi/
+zapret-win-bundle/
+icon.iconset/
+
+# журналы и локальные настройки
+*.log

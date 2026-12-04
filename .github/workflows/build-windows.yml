@@ -3,56 +3,107 @@ name: build-windows
 on:
   push:
     branches: [main, master]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
   workflow_call:
 
+permissions:
+  contents: read
+
+env:
+  # Версия движка фиксируется тегом бандла, чтобы сборка была повторяемой.
+  ZAPRET_BUNDLE: https://github.com/bol-van/zapret-win-bundle.git
+
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   windows:
+    needs: ci
     runs-on: windows-latest
     env:
       CGO_ENABLED: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - name: Remove stale files from old versions
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.mod
+
+      - name: Зависимости
         shell: bash
         run: |
-          # main.go остался от первой (консольной) версии и конфликтует с gui.go
-          rm -f main.go
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: 'stable'
+          go mod tidy
+          go mod verify
 
       - name: Build goob.exe
         shell: bash
         run: |
           go version
           gcc --version | head -1
-          go mod tidy
-          # иконка exe: ресурсный файл .syso подхватывается go build автоматически
+          # go.sum создан шагом «Зависимости» из go.mod; сборка его не меняет.
           go install github.com/akavel/rsrc@v0.10.2
-          export PATH="$PATH:$(cygpath "$(go env GOPATH)")/bin"
+          export PATH="$PATH:$(go env GOPATH)/bin"
           rsrc -arch amd64 -ico icon.ico -o rsrc_windows_amd64.syso
           mkdir -p dist/goob
-          go build -ldflags "-H=windowsgui -s -w" -o dist/goob/goob.exe .
+          go build -trimpath \
+            -ldflags "-H=windowsgui -s -w -X main.version=${GITHUB_REF_NAME}" \
+            -o dist/goob/goob.exe .
 
-      - name: Fetch winws (zapret)
+      - name: Собрать движок (детерминированно)
         shell: bash
         run: |
-          git clone --depth 1 https://github.com/bol-van/zapret-win-bundle
-          find zapret-win-bundle \( -iname 'winws.exe' -o -iname 'WinDivert*' -o -iname 'cygwin1.dll' -o -iname '*.bin' \) -type f | while read -r f; do
-            cp "$f" dist/goob/
+          # Раньше здесь был find по всему бандлу: в нём лежит шесть
+          # WinDivert64.sys, включая arm64, и три WinDivert.dll, поэтому
+          # в amd64-архив мог попасть драйвер другой архитектуры.
+          # Теперь: движок - строго из zapret-winws, payload-ы - из
+          # blockcheck/zapret/files/fake (в zapret-winws/files лежит только
+          # QUIC, а стратегиям нужен ещё tls_clienthello).
+          git clone --depth 1 "$ZAPRET_BUNDLE" bundle
+          ENGINE=bundle/zapret-winws
+          FAKE=bundle/blockcheck/zapret/files/fake
+
+          copy() { # copy <src> <dst-name>
+            test -f "$1" || { echo "нет файла: $1"; exit 1; }
+            cp "$1" "dist/goob/$2"
+          }
+          for f in winws.exe WinDivert.dll WinDivert64.sys cygwin1.dll; do
+            copy "$ENGINE/$f" "$f"
           done
+
+          # {bin} в стратегиях указывает на папку с goob.exe, поэтому
+          # payload-ы кладём рядом с ним.
+          for f in tls_clienthello_www_google_com.bin \
+                   quic_initial_www_google_com.bin \
+                   stun.bin discord-ip-discovery-with-port.bin; do
+            copy "$FAKE/$f" "$f"
+          done
+
           echo "--- dist/goob ---"; ls -la dist/goob
-          test -f dist/goob/winws.exe || { echo "winws.exe not found in zapret-win-bundle"; find zapret-win-bundle -maxdepth 3 | head -80; exit 1; }
+
+      - name: Проверить комплект
+        shell: bash
+        run: |
+          # Ровно то, на что ссылаются стратегии в backend_win.go.
+          for f in goob.exe winws.exe WinDivert.dll WinDivert64.sys cygwin1.dll \
+                   tls_clienthello_www_google_com.bin quic_initial_www_google_com.bin \
+                   stun.bin discord-ip-discovery-with-port.bin; do
+            test -f "dist/goob/$f" || { echo "в архиве нет $f"; exit 1; }
+          done
+          # Ни один путь из стратегий не должен остаться без файла.
+          grep -rho '{bin}/[A-Za-z0-9_.-]*' backend_win.go | sed 's|{bin}/||' | sort -u |
+            while read -r f; do
+              test -f "dist/goob/$f" || { echo "стратегия ссылается на отсутствующий $f"; exit 1; }
+            done
+          echo "комплект полный"
 
       - name: Package
         shell: pwsh
         run: Compress-Archive -Path dist/goob -DestinationPath goob-windows.zip
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: goob-windows
           path: goob-windows.zip
