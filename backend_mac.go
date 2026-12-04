@@ -166,7 +166,6 @@ func (macBackend) Start(s Strategy, slot int) (*exec.Cmd, *url.URL, error) {
 	return nil, nil, fmt.Errorf("не удалось запустить ciadpi: все выбранные локальные порты заняты (последняя ошибка: %v)", lastErr)
 }
 
-
 // waitForListener confirms that the child actually bound its requested port.
 // A live process alone is insufficient: ciadpi may still be starting or may
 // have failed asynchronously while its parent remains alive.
