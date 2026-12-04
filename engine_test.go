@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -201,6 +202,51 @@ func TestProbeWithSortsCriticalFirst(t *testing.T) {
 		} else if seenOptional {
 			t.Fatalf("критичная проверка %q идёт после необязательной", c.Name)
 		}
+	}
+}
+
+func TestCheckTargetAllowsOnlyKnownImage404(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("not found"))
+	}))
+	defer srv.Close()
+
+	if err := checkTarget(srv.Client(), target{URL: srv.URL}); err == nil {
+		t.Fatal("обычный HTTP 404 не должен считаться успехом")
+	}
+	if err := checkTarget(srv.Client(), target{URL: srv.URL, NotFoundContentType: "image/"}); err != nil {
+		t.Fatalf("ожидаемый 404 image/* должен подтверждать доступность CDN: %v", err)
+	}
+}
+
+func TestCheckWebSocketHandshake(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") ||
+			!hasHeaderToken(r.Header.Get("Connection"), "upgrade") ||
+			r.Header.Get("Sec-WebSocket-Version") != "13" {
+			http.Error(w, "upgrade required", http.StatusBadRequest)
+			return
+		}
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "hijacking unavailable", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hijacker.Hijack()
+		if err != nil {
+			return
+		}
+		_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: %s\\r\\n\\r\\n", websocketAccept(r.Header.Get("Sec-WebSocket-Key")))
+		_ = rw.Flush()
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	client := srv.Client()
+	if err := checkWebSocket(client, srv.URL); err != nil {
+		t.Fatalf("валидный WebSocket handshake должен проходить: %v", err)
 	}
 }
 
