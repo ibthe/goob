@@ -3,9 +3,13 @@ name: build-macos
 on:
   push:
     branches: [main, master]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
   workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   macos:
@@ -15,22 +19,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Remove stale files from old versions
-        shell: bash
-        run: |
-          # main.go остался от первой (консольной) версии и конфликтует с gui.go
-          rm -f main.go
-
       - uses: actions/setup-go@v5
         with:
-          go-version: 'stable'
+          go-version-file: go.mod
+
+      - name: Проверки
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race ./...
 
       - name: Prepare
         run: |
           go version
-          go mod tidy
           git clone --depth 1 https://github.com/hufrea/byedpi
-          # иконка приложения .icns
           mkdir icon.iconset
           for s in 16 32 128 256 512; do
             sips -z $s $s icon.png --out icon.iconset/icon_${s}x${s}.png
@@ -44,11 +46,14 @@ jobs:
             cc_arch=$([ "$arch" = amd64 ] && echo x86_64 || echo arm64)
             rm -rf goob.app
             mkdir -p goob.app/Contents/MacOS goob.app/Contents/Resources
-            GOOS=darwin GOARCH=$arch go build -ldflags "-s -w" -o goob.app/Contents/MacOS/goob .
+            GOOS=darwin GOARCH=$arch go build -mod=readonly -trimpath \
+              -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" \
+              -o goob.app/Contents/MacOS/goob .
             make -C byedpi clean || true
             make -C byedpi CC="clang -arch $cc_arch"
             cp byedpi/ciadpi goob.app/Contents/MacOS/ciadpi
             cp goob.icns goob.app/Contents/Resources/goob.icns
+            cp LICENSE THIRD_PARTY_NOTICES.md goob.app/Contents/Resources/
             cat > goob.app/Contents/Info.plist <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -60,14 +65,20 @@ jobs:
             <key>CFBundleExecutable</key><string>goob</string>
             <key>CFBundleIconFile</key><string>goob</string>
             <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>0.1.0</string>
-            <key>CFBundleVersion</key><string>1</string>
+            <key>CFBundleShortVersionString</key><string>0.2.0</string>
+            <key>CFBundleVersion</key><string>2</string>
             <key>LSMinimumSystemVersion</key><string>11.0</string>
             <key>NSHighResolutionCapable</key><true/>
+            <key>LSUIElement</key><false/>
           </dict>
           </plist>
           PLIST
             chmod +x goob.app/Contents/MacOS/*
+            # Проверяем, что движок действительно внутри пакета и запускается.
+            test -x goob.app/Contents/MacOS/ciadpi
+            test -x goob.app/Contents/MacOS/goob
+            file goob.app/Contents/MacOS/ciadpi | grep -q "$cc_arch"
+            # ad-hoc подпись: без неё macOS не запустит неподписанный пакет
             codesign --force --deep --sign - goob.app
             ditto -c -k --keepParent goob.app goob-macos-$arch.zip
           done

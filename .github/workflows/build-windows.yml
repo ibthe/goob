@@ -3,9 +3,17 @@ name: build-windows
 on:
   push:
     branches: [main, master]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
   workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # Версия движка фиксируется тегом бандла, чтобы сборка была повторяемой.
+  ZAPRET_BUNDLE: https://github.com/bol-van/zapret-win-bundle.git
 
 jobs:
   windows:
@@ -15,38 +23,66 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Remove stale files from old versions
-        shell: bash
-        run: |
-          # main.go остался от первой (консольной) версии и конфликтует с gui.go
-          rm -f main.go
-
       - uses: actions/setup-go@v5
         with:
-          go-version: 'stable'
+          go-version-file: go.mod
+
+      - name: Проверки
+        shell: bash
+        run: |
+          gofmt -l .
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race ./...
 
       - name: Build goob.exe
         shell: bash
         run: |
           go version
           gcc --version | head -1
-          go mod tidy
-          # иконка exe: ресурсный файл .syso подхватывается go build автоматически
+          # -mod=readonly: сборка не имеет права менять go.mod/go.sum
           go install github.com/akavel/rsrc@v0.10.2
-          export PATH="$PATH:$(cygpath "$(go env GOPATH)")/bin"
+          export PATH="$PATH:$(go env GOPATH)/bin"
           rsrc -arch amd64 -ico icon.ico -o rsrc_windows_amd64.syso
           mkdir -p dist/goob
-          go build -ldflags "-H=windowsgui -s -w" -o dist/goob/goob.exe .
+          go build -mod=readonly -trimpath \
+            -ldflags "-H=windowsgui -s -w -X main.version=${GITHUB_REF_NAME}" \
+            -o dist/goob/goob.exe .
 
-      - name: Fetch winws (zapret)
+      - name: Собрать движок (детерминированно)
         shell: bash
         run: |
-          git clone --depth 1 https://github.com/bol-van/zapret-win-bundle
-          find zapret-win-bundle \( -iname 'winws.exe' -o -iname 'WinDivert*' -o -iname 'cygwin1.dll' -o -iname '*.bin' \) -type f | while read -r f; do
-            cp "$f" dist/goob/
+          # Раньше здесь был find по всему бандлу: в нём лежит шесть
+          # WinDivert64.sys, включая arm64, и три WinDivert.dll, поэтому
+          # в amd64-архив мог попасть драйвер другой архитектуры.
+          # Берём только готовый каталог zapret-winws.
+          git clone --depth 1 "$ZAPRET_BUNDLE" bundle
+          SRC=bundle/zapret-winws
+          for f in winws.exe WinDivert.dll WinDivert64.sys cygwin1.dll; do
+            test -f "$SRC/$f" || { echo "нет $SRC/$f"; exit 1; }
+            cp "$SRC/$f" dist/goob/
           done
-          echo "--- dist/goob ---"; ls -la dist/goob
-          test -f dist/goob/winws.exe || { echo "winws.exe not found in zapret-win-bundle"; find zapret-win-bundle -maxdepth 3 | head -80; exit 1; }
+          mkdir -p dist/goob/files
+          cp "$SRC"/files/*.bin dist/goob/files/
+          # payload-ы, на которые ссылаются стратегии
+          for f in quic_initial_www_google_com.bin tls_clienthello_www_google_com.bin; do
+            test -f "dist/goob/files/$f" || { echo "нет payload $f"; exit 1; }
+          done
+          echo "--- dist/goob ---"; ls -la dist/goob dist/goob/files
+
+      - name: Проверить комплект
+        shell: bash
+        run: |
+          for f in goob.exe winws.exe WinDivert.dll WinDivert64.sys cygwin1.dll \
+                   files/quic_initial_www_google_com.bin files/tls_clienthello_www_google_com.bin; do
+            test -f "dist/goob/$f" || { echo "в архиве нет $f"; exit 1; }
+          done
+
+      - name: Лицензии в архив
+        shell: bash
+        run: |
+          cp LICENSE THIRD_PARTY_NOTICES.md dist/goob/
+          cp bundle/readme.md dist/goob/ZAPRET-README.md 2>/dev/null || true
 
       - name: Package
         shell: pwsh

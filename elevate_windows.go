@@ -11,25 +11,39 @@ import (
 )
 
 // ensureAdmin перезапускает программу с правами администратора (запрос UAC).
-func ensureAdmin() {
+// Возвращает false, если запуск от администратора не удался: без прав
+// WinDivert не загрузится, и молча работать дальше нельзя.
+func ensureAdmin() bool {
 	if windows.GetCurrentProcessToken().IsElevated() {
-		return
+		return true
 	}
 	exe, err := os.Executable()
-	if err != nil {
-		return
+	if err != nil || exe == "" {
+		return false
 	}
-	var args []string
+	// Аргументы экранируются целиком: раньше кавычки добавлялись только при
+	// наличии пробела, и путь с `"` внутри ломал перезапуск.
+	params := make([]string, 0, len(os.Args)-1)
 	for _, a := range os.Args[1:] {
-		if strings.ContainsAny(a, " \t") {
-			a = `"` + a + `"`
-		}
-		args = append(args, a)
+		params = append(params, windows.EscapeArg(a))
 	}
-	verb, _ := syscall.UTF16PtrFromString("runas")
-	file, _ := syscall.UTF16PtrFromString(exe)
-	params, _ := syscall.UTF16PtrFromString(strings.Join(args, " "))
-	if err := windows.ShellExecute(0, verb, file, params, nil, windows.SW_NORMAL); err == nil {
-		os.Exit(0)
+	verb, verbErr := syscall.UTF16PtrFromString("runas")
+	file, fileErr := syscall.UTF16PtrFromString(exe)
+	args, argsErr := syscall.UTF16PtrFromString(strings.Join(params, " "))
+	if verbErr != nil || fileErr != nil || argsErr != nil {
+		return false
 	}
+	if err := windows.ShellExecute(0, verb, file, args, nil, windows.SW_NORMAL); err != nil {
+		return false
+	}
+	os.Exit(0)
+	return true
+}
+
+// notifyStartupError показывает сообщение до создания окна. Используется,
+// когда продолжать нельзя (нет прав администратора).
+func notifyStartupError(msg string) {
+	text, _ := syscall.UTF16PtrFromString(msg)
+	caption, _ := syscall.UTF16PtrFromString("goob")
+	_, _ = windows.MessageBox(0, text, caption, windows.MB_OK|windows.MB_ICONERROR)
 }
