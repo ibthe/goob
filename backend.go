@@ -26,7 +26,7 @@ type backend interface {
 	Start(s Strategy, slot int) (*exec.Cmd, *url.URL, error)
 	Parallel() int // сколько стратегий можно проверять одновременно
 	Enable() error
-	Disable()
+	Disable() error
 	// Recheck проверяет, что обход действительно применён к трафику пользователя.
 	Recheck() error
 	// Cleanup убирает только наши хвосты от прошлого запуска goob.
