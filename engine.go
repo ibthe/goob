@@ -469,7 +469,12 @@ func better(a, b result) bool {
 
 // probe проверяет все цели. proxy == nil - прямое соединение.
 func probe(proxy *url.URL) []Check {
-	client := newClient(proxy, probeTimeout)
+	return probeWith(newClient(proxy, probeTimeout))
+}
+
+// probeWith отделяет проверку целей от создания клиента: тесты подставляют
+// свой клиент и свои цели, чтобы не зависеть от сети.
+func probeWith(client *http.Client) []Check {
 	checks := make([]Check, len(targets)+1)
 	var wg sync.WaitGroup
 	for i, t := range targets {

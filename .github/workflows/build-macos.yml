@@ -12,22 +12,25 @@ permissions:
   contents: read
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   macos:
+    needs: ci
     runs-on: macos-latest
     env:
       CGO_ENABLED: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
 
-      - name: Проверки
+      - name: Зависимости
         run: |
-          test -z "$(gofmt -l .)"
-          go vet ./...
-          go test -race ./...
+          go mod tidy
+          go mod verify
 
       - name: Prepare
         run: |
@@ -46,7 +49,7 @@ jobs:
             cc_arch=$([ "$arch" = amd64 ] && echo x86_64 || echo arm64)
             rm -rf goob.app
             mkdir -p goob.app/Contents/MacOS goob.app/Contents/Resources
-            GOOS=darwin GOARCH=$arch go build -mod=readonly -trimpath \
+            GOOS=darwin GOARCH=$arch go build -trimpath \
               -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" \
               -o goob.app/Contents/MacOS/goob .
             make -C byedpi clean || true
@@ -84,7 +87,7 @@ jobs:
           done
           ls -la
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: goob-macos
           path: goob-macos-*.zip

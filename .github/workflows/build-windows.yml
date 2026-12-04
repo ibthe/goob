@@ -16,36 +16,38 @@ env:
   ZAPRET_BUNDLE: https://github.com/bol-van/zapret-win-bundle.git
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   windows:
+    needs: ci
     runs-on: windows-latest
     env:
       CGO_ENABLED: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
 
-      - name: Проверки
+      - name: Зависимости
         shell: bash
         run: |
-          gofmt -l .
-          test -z "$(gofmt -l .)"
-          go vet ./...
-          go test -race ./...
+          go mod tidy
+          go mod verify
 
       - name: Build goob.exe
         shell: bash
         run: |
           go version
           gcc --version | head -1
-          # -mod=readonly: сборка не имеет права менять go.mod/go.sum
+          # go.sum создан шагом «Зависимости» из go.mod; сборка его не меняет.
           go install github.com/akavel/rsrc@v0.10.2
           export PATH="$PATH:$(go env GOPATH)/bin"
           rsrc -arch amd64 -ico icon.ico -o rsrc_windows_amd64.syso
           mkdir -p dist/goob
-          go build -mod=readonly -trimpath \
+          go build -trimpath \
             -ldflags "-H=windowsgui -s -w -X main.version=${GITHUB_REF_NAME}" \
             -o dist/goob/goob.exe .
 
@@ -88,7 +90,7 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path dist/goob -DestinationPath goob-windows.zip
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: goob-windows
           path: goob-windows.zip

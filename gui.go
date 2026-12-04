@@ -336,7 +336,7 @@ func main() {
 			text = strings.Join(lines, "\n")
 			logMu.Unlock()
 		}
-		w.Clipboard().SetContent(text)
+		a.Clipboard().SetContent(text)
 		dialog.ShowInformation("Журнал", "Последние строки журнала скопированы в буфер обмена.", w)
 	})
 

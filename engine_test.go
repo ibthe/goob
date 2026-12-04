@@ -184,8 +184,13 @@ func TestCheckTargetStatusAndMarker(t *testing.T) {
 	}
 }
 
-func TestProbeSortsCriticalFirst(t *testing.T) {
-	cs := probe(nil)
+func TestProbeWithSortsCriticalFirst(t *testing.T) {
+	// Свой клиент на заглушку: тест не должен зависеть от сети в CI.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	cs := probeWith(srv.Client())
 	if len(cs) != len(targets)+1 {
 		t.Fatalf("probe вернул %d проверок, ожидалось %d", len(cs), len(targets)+1)
 	}
