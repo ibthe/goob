@@ -15,6 +15,7 @@ import (
 type Check struct {
 	Name string
 	OK   bool
+	Err  string // причина неудачи: таймаут, сброс, DNS и т.д.
 }
 
 type Phase int
@@ -52,6 +53,8 @@ type Engine struct {
 	OnState  func(State)
 	SpeedURL string
 	MinSpeed float64 // КБ/с для SpeedURL
+	Custom   string  // свои параметры движка, пробуются первыми
+	baseOK   int     // сколько целей открывается без обхода
 
 	mu       sync.Mutex
 	running  bool
@@ -160,6 +163,9 @@ func (e *Engine) run(force bool) {
 		close(e.done)
 	}()
 	e.b.Cleanup()
+	base := probe(nil)
+	e.baseOK = countOK(base)
+	e.logf("Без обхода открывается %d из %d. %s", countOK(base), len(base), describeFails(base))
 	cache := ""
 	if !force {
 		cache = loadCache()
@@ -238,6 +244,10 @@ func (e *Engine) run(force bool) {
 
 func (e *Engine) choose(cached string) (Strategy, []Check, bool) {
 	list := e.b.Strategies()
+	if args := strings.Fields(e.Custom); len(args) > 0 {
+		list = append([]Strategy{{Name: "Свои параметры", Args: args}}, list...)
+		cached = "Свои параметры"
+	}
 	for i, s := range list {
 		if s.Name == cached && i > 0 {
 			list[0], list[i] = list[i], list[0]
@@ -300,17 +310,11 @@ func (e *Engine) choose(cached string) (Strategy, []Check, bool) {
 				continue
 			}
 			r := res[j]
-			var failed []string
-			for _, c := range r.checks {
-				if !c.OK {
-					failed = append(failed, c.Name)
-				}
-			}
 			sp := ""
 			if r.speed > 0 {
 				sp = fmt.Sprintf(", %.0f КБ/с", r.speed/1024)
 			}
-			e.logf("%s: %d/%d%s %s", s.Name, countOK(r.checks), len(r.checks), sp, strings.Join(failed, ", "))
+			e.logf("%s: %d/%d%s %s", s.Name, countOK(r.checks), len(r.checks), sp, describeFails(r.checks))
 			if e.good(r) {
 				return s, r.checks, true
 			}
@@ -320,8 +324,8 @@ func (e *Engine) choose(cached string) (Strategy, []Check, bool) {
 			}
 		}
 	}
-	// Полного прохождения нет: берём лучшую, если она хоть что-то открывает.
-	if haveBest && countOK(bestR.checks) > len(bestR.checks)/2 {
+	// Полного прохождения нет: берём лучшую, если она открывает больше, чем прямое соединение.
+	if haveBest && countOK(bestR.checks) > e.baseOK {
 		return best, bestR.checks, true
 	}
 	return best, bestR.checks, false
@@ -348,13 +352,14 @@ func probe(proxy *url.URL) []Check {
 			if err == nil {
 				resp.Body.Close()
 			}
-			checks[i] = Check{label, err == nil}
+			checks[i] = Check{Name: label, OK: err == nil, Err: classify(err)}
 		}(i, t.Label, t.URL)
 	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		checks[len(targets)] = Check{"YouTube (видео)", gvCheck(client)}
+		err := gvCheck(client)
+		checks[len(targets)] = Check{Name: "YouTube (видео)", OK: err == nil, Err: classify(err)}
 	}()
 	wg.Wait()
 	return checks
@@ -362,10 +367,10 @@ func probe(proxy *url.URL) []Check {
 
 // gvCheck берёт реальный кэш-сервер YouTube у redirector и проверяет TLS до него.
 // Если список получен, но хост не распознан, проверка считается пройденной.
-func gvCheck(client *http.Client) bool {
+func gvCheck(client *http.Client) error {
 	resp, err := client.Get("https://redirector.googlevideo.com/report_mapping?di=no")
 	if err != nil {
-		return false
+		return err
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	resp.Body.Close()
@@ -373,13 +378,52 @@ func gvCheck(client *http.Client) bool {
 		if strings.HasSuffix(f, ".googlevideo.com") {
 			r2, err := client.Get("https://" + f + "/generate_204")
 			if err != nil {
-				return false
+				return err
 			}
 			r2.Body.Close()
-			return true
+			return nil
 		}
 	}
-	return true
+	return nil
+}
+
+// classify переводит ошибку соединения в понятную причину.
+func classify(err error) string {
+	if err == nil {
+		return ""
+	}
+	m := err.Error()
+	switch {
+	case strings.Contains(m, "timeout"), strings.Contains(m, "deadline"):
+		return "таймаут"
+	case strings.Contains(m, "reset"):
+		return "сброс RST"
+	case strings.Contains(m, "EOF"):
+		return "обрыв EOF"
+	case strings.Contains(m, "refused"):
+		return "порт закрыт"
+	case strings.Contains(m, "no such host"), strings.Contains(m, "lookup"):
+		return "DNS"
+	case strings.Contains(m, "tls"), strings.Contains(m, "certificate"):
+		return "ошибка TLS"
+	}
+	if len(m) > 50 {
+		m = m[len(m)-50:]
+	}
+	return m
+}
+
+func describeFails(cs []Check) string {
+	var p []string
+	for _, c := range cs {
+		if !c.OK {
+			p = append(p, c.Name+" ("+c.Err+")")
+		}
+	}
+	if len(p) == 0 {
+		return ""
+	}
+	return "Не прошли: " + strings.Join(p, ", ")
 }
 
 // speed: скорость скачивания ссылки в байт/с за максимум 8 секунд.

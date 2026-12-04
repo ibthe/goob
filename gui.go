@@ -45,6 +45,10 @@ func main() {
 
 	eng := NewEngine(newBackend())
 	prefs := a.Preferences()
+	applyPrefs := func() {
+		eng.SpeedURL = strings.TrimSpace(prefs.String("speedURL"))
+		eng.Custom = strings.TrimSpace(prefs.String("customArgs"))
+	}
 
 	// ---- Верхняя часть: статус и главная кнопка ----
 	title := canvas.NewText("Выключено", colGray)
@@ -67,11 +71,13 @@ func main() {
 		}
 		objs := make([]fyne.CanvasObject, 0, len(cs))
 		for _, c := range cs {
-			mark := "✗  "
-			if c.OK {
-				mark = "✓  "
+			text := "✓  " + c.Name
+			if !c.OK {
+				text = "✗  " + c.Name + " (" + c.Err + ")"
 			}
-			objs = append(objs, widget.NewLabel(mark+c.Name))
+			l := widget.NewLabel(text)
+			l.Wrapping = fyne.TextWrapWord
+			objs = append(objs, l)
 		}
 		services.Objects = objs
 		services.Refresh()
@@ -103,7 +109,7 @@ func main() {
 			go eng.Stop()
 			return
 		}
-		eng.SpeedURL = strings.TrimSpace(prefs.String("speedURL"))
+		applyPrefs()
 		eng.Start(false)
 	}
 	btn.OnTapped = toggle
@@ -205,16 +211,24 @@ func main() {
 		"найдите запрос videoplayback и вставьте его адрес. Ссылка временная.")
 	speedHelp.Wrapping = fyne.TextWrapWord
 
+	customEntry := widget.NewEntry()
+	customEntry.SetPlaceHolder("например: --oob 1+s --split 3+s")
+	customEntry.SetText(prefs.String("customArgs"))
+	customEntry.OnChanged = func(s string) { prefs.SetString("customArgs", s) }
+	customHelp := widget.NewLabel("Свои параметры движка (ciadpi на macOS, winws на Windows). " +
+		"Если знаете рабочие параметры для вашего провайдера, укажите их: они проверяются первыми.")
+	customHelp.Wrapping = fyne.TextWrapWord
+
 	rescan := widget.NewButtonWithIcon("Подобрать стратегию заново", theme.ViewRefreshIcon(), func() {
 		go func() {
 			eng.Stop()
-			eng.SpeedURL = strings.TrimSpace(prefs.String("speedURL"))
+			applyPrefs()
 			eng.Start(true)
 		}()
 	})
 
 	settings := widget.NewAccordion(
-		widget.NewAccordionItem("Настройки", container.NewVBox(auto, speedEntry, speedHelp, rescan)),
+		widget.NewAccordionItem("Настройки", container.NewVBox(auto, customEntry, customHelp, speedEntry, speedHelp, rescan)),
 		widget.NewAccordionItem("Журнал", logBox),
 	)
 
@@ -244,7 +258,7 @@ func main() {
 		go func() {
 			time.Sleep(400 * time.Millisecond)
 			fyne.Do(w.Hide)
-			eng.SpeedURL = strings.TrimSpace(prefs.String("speedURL"))
+			applyPrefs()
 			eng.Start(false)
 		}()
 	} else {

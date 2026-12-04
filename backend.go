@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -10,6 +11,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 type Strategy struct {
@@ -35,10 +38,56 @@ func newBackend() backend {
 	return macBackend{}
 }
 
+// waiters: канал завершения для каждого запущенного процесса.
+var waiters sync.Map // *exec.Cmd -> chan struct{}
+
+func track(cmd *exec.Cmd) <-chan error {
+	ch := make(chan error, 1)
+	done := make(chan struct{})
+	waiters.Store(cmd, done)
+	go func() {
+		err := cmd.Wait()
+		close(done)
+		ch <- err
+	}()
+	return ch
+}
+
+// startChecked запускает процесс и, если он завершился сразу (неверные аргументы,
+// неподдерживаемая опция, нет прав), возвращает его вывод как ошибку.
+func startChecked(cmd *exec.Cmd, who string) error {
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	exited := track(cmd)
+	select {
+	case err := <-exited:
+		msg := strings.TrimSpace(out.String())
+		if msg == "" && err != nil {
+			msg = err.Error()
+		}
+		if len(msg) > 300 {
+			msg = msg[:300]
+		}
+		return fmt.Errorf("%s завершился сразу: %s", who, msg)
+	case <-time.After(400 * time.Millisecond):
+		return nil
+	}
+}
+
 func kill(cmd *exec.Cmd) {
-	if cmd != nil && cmd.Process != nil {
-		cmd.Process.Kill()
-		cmd.Wait()
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	cmd.Process.Kill()
+	if v, ok := waiters.Load(cmd); ok {
+		select {
+		case <-v.(chan struct{}):
+		case <-time.After(3 * time.Second):
+		}
+		waiters.Delete(cmd)
 	}
 }
 
@@ -130,8 +179,8 @@ func (winBackend) Start(s Strategy, _ int) (*exec.Cmd, *url.URL, error) {
 	cmd := exec.Command(exe, expand(args)...)
 	cmd.Dir = binDir()
 	hideWindow(cmd)
-	if err := cmd.Start(); err != nil {
-		return nil, nil, fmt.Errorf("%v (нужны права администратора)", err)
+	if err := startChecked(cmd, "winws"); err != nil {
+		return nil, nil, err
 	}
 	return cmd, nil, nil
 }
@@ -150,24 +199,37 @@ type macBackend struct{}
 
 const macPort = "1080"
 
+// На macOS byedpi не умеет fake/md5sig/ttl (эти режимы собираются только под Linux и Windows),
+// поэтому перебираем комбинации split, oob, disoob, disorder и tlsrec.
 func (macBackend) Strategies() []Strategy {
-	m := func(name string, a ...string) Strategy { return Strategy{name, a} }
-	return []Strategy{
-		m("split+tlsrec", "--split", "1+s", "--tlsrec", "1+s"),
-		m("disorder+tlsrec", "--disorder", "1", "--tlsrec", "1+s"),
-		m("split+disorder+tlsrec", "--split", "1", "--disorder", "3+s", "--tlsrec", "1+s"),
-		m("tlsrec only", "--tlsrec", "3+s"),
-		m("split midsld", "--split", "1", "--split", "3+s"),
-		m("oob+split", "--oob", "1+s", "--split", "3+s"),
-		m("disoob+tlsrec", "--disoob", "1+s", "--tlsrec", "1+s"),
-		m("disoob+split", "--disoob", "1", "--split", "5+s"),
-		m("fake-ttl8+md5+split", "--fake", "-1", "--ttl", "8", "--md5sig", "--split", "1+s"),
-		m("fake-ttl5+sni+disorder", "--fake", "-1", "--ttl", "5", "--fake-sni", "www.google.com", "--disorder", "1+s"),
-		m("fake-ttl6+tlsrec", "--fake", "-1", "--ttl", "6", "--md5sig", "--tlsrec", "1+s"),
-		m("fake-sni+split", "--fake", "-1", "--ttl", "8", "--fake-sni", "ya.ru", "--split", "2+s"),
-		m("drop-sack+disorder", "--drop-sack", "--disorder", "1+s", "--tlsrec", "1+s"),
-		m("auto torst+split", "--auto=torst,redirect,ssl_err", "--split", "1+s", "--tlsrec", "1+s"),
+	var out []Strategy
+	add := func(args ...string) {
+		out = append(out, Strategy{Name: strings.Join(args, " "), Args: args})
 	}
+	pairs := [][]string{
+		{"--oob", "1+s", "--split", "3+s"},
+		{"--oob", "1", "--split", "2"},
+		{"--split", "1", "--oob", "1"},
+		{"--split", "1+s", "--disorder", "3+s"},
+		{"--split", "1", "--disorder", "3+s"},
+		{"--split", "1+s", "--disoob", "3+s"},
+		{"--disoob", "1", "--split", "2"},
+	}
+	for _, tr := range [][]string{nil, {"--tlsrec", "3+s"}, {"--tlsrec", "1+s"}} {
+		for _, p := range pairs {
+			add(append(append([]string{}, p...), tr...)...)
+		}
+	}
+	for _, m := range []string{"--oob", "--disoob", "--disorder", "--split"} {
+		for _, pos := range []string{"1", "1+s", "3+s"} {
+			for _, tr := range [][]string{nil, {"--tlsrec", "1+s"}} {
+				add(append([]string{m, pos}, tr...)...)
+			}
+		}
+	}
+	add("--tlsrec", "1+s")
+	add("--tlsrec", "3+s")
+	return out
 }
 
 func (macBackend) Parallel() int { return 4 } // у каждого слота свой порт
@@ -180,7 +242,7 @@ func (macBackend) Start(s Strategy, slot int) (*exec.Cmd, *url.URL, error) {
 	port := strconv.Itoa(1080 + slot)
 	args := append([]string{"-i", "127.0.0.1", "-p", port}, s.Args...)
 	cmd := exec.Command(exe, args...)
-	if err := cmd.Start(); err != nil {
+	if err := startChecked(cmd, "ciadpi"); err != nil {
 		return nil, nil, err
 	}
 	u, _ := url.Parse("socks5://127.0.0.1:" + port)

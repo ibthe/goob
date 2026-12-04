@@ -15,6 +15,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Remove stale files from old versions
+        shell: bash
+        run: |
+          # main.go остался от первой (консольной) версии и конфликтует с gui.go
+          rm -f main.go
+
       - uses: actions/setup-go@v5
         with:
           go-version: 'stable'
