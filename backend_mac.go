@@ -263,6 +263,36 @@ var (
 )
 
 func enableMacProxies() error {
+	// The snapshot is durable: if the app is force-quit or the Mac reboots,
+	// the next launch can restore the settings that existed before goob.
+	savedStateMu.Lock()
+	if savedState == nil {
+		previous, found, err := loadProxySnapshot()
+		if err != nil {
+			savedStateMu.Unlock()
+			return fmt.Errorf("не удалось прочитать сохранённые настройки прокси: %w", err)
+		}
+		if found {
+			savedState = previous
+		} else {
+			savedState = snapshotProxies()
+			if len(savedState) == 0 {
+				savedStateMu.Unlock()
+				return errors.New("не найдено ни одного сетевого подключения")
+			}
+			if err := saveProxySnapshot(savedState); err != nil {
+				savedState = nil
+				savedStateMu.Unlock()
+				return fmt.Errorf("не удалось сохранить прежние настройки прокси: %w", err)
+			}
+		}
+	}
+	st := savedState
+	savedStateMu.Unlock()
+	if len(st) == 0 {
+		return errors.New("не найдено ни одного сетевого подключения")
+	}
+
 	frontMu.Lock()
 	if front == nil {
 		f, err := startFront(macHost+":"+macFront, net.JoinHostPort(macHost, getActivePort()))
@@ -274,18 +304,6 @@ func enableMacProxies() error {
 	}
 	frontMu.Unlock()
 
-	// Снимок делается один раз, до изменения настроек: повторные вызовы
-	// Enable (например, после перезапуска движка) не затрут исходное
-	// состояние и не «запомнят» собственный прокси goob.
-	savedStateMu.Lock()
-	if savedState == nil {
-		savedState = snapshotProxies()
-	}
-	st := savedState
-	savedStateMu.Unlock()
-	if len(st) == 0 {
-		return errors.New("не найдено ни одного сетевого подключения")
-	}
 	return runNet(proxyCmds(st, true))
 }
 
@@ -303,26 +321,37 @@ func disableMacProxies() {
 
 	savedStateMu.Lock()
 	st := savedState
-	savedState = nil
 	savedStateMu.Unlock()
-
-	// Если снимка нет (первый запуск новой версии после старой), выключаем
-	// только прокси, указывающий на наш порт, и не трогаем чужие настройки.
 	if st == nil {
-		// После аварийного завершения снимка в памяти уже нет. Выключаем
-		// только те виды прокси, которые всё ещё указывают на goob.
-		var cmds [][]string
-		for _, service := range macServices() {
-			for _, kind := range proxyKinds {
-				if pointsToUs(getProxy(kind, service)) {
-					cmds = append(cmds, []string{"networksetup", "-set" + kind + "proxystate", service, "off"})
-				}
-			}
+		previous, found, err := loadProxySnapshot()
+		if err == nil && found {
+			st = previous
 		}
-		_ = runNet(cmds)
+	}
+
+	current := snapshotProxies()
+	var cmds [][]string
+	if st != nil {
+		cmds = proxyRestoreOwnedCmds(st, current)
+	} else {
+		// Legacy recovery: no snapshot exists, so only turn off settings
+		// that still point at goob. Never clear another proxy's settings.
+		cmds = proxyDisableOwnedCmds(current)
+	}
+	if err := runNet(cmds); err != nil {
+		// Keep the snapshot for the next launch if the user cancels the
+		// administrator prompt or a networksetup command fails.
+		savedStateMu.Lock()
+		savedState = st
+		savedStateMu.Unlock()
 		return
 	}
-	_ = runNet(proxyCmds(st, false))
+	if st != nil {
+		_ = removeProxySnapshot()
+	}
+	savedStateMu.Lock()
+	savedState = nil
+	savedStateMu.Unlock()
 }
 
 // Recheck проверяет, что приложения действительно ходят через goob, а не
@@ -360,11 +389,33 @@ func (macBackend) Recheck() error {
 // спрашиваем - cleanup вызывается в том числе при выходе из программы.
 func (macBackend) Cleanup() {
 	killAll()
-	for _, service := range macServices() {
-		for _, kind := range proxyKinds {
-			if pointsToUs(getProxy(kind, service)) {
-				_ = exec.Command("networksetup", "-set"+kind+"proxystate", service, "off").Run()
-			}
+	frontMu.Lock()
+	if front != nil {
+		front.stop()
+		front = nil
+	}
+	frontMu.Unlock()
+
+	saved, found, loadErr := loadProxySnapshot()
+	current := snapshotProxies()
+	if len(current) == 0 {
+		return
+	}
+	var cmds [][]string
+	if loadErr == nil && found {
+		cmds = proxyRestoreOwnedCmds(saved, current)
+	} else {
+		// No durable snapshot (old version or damaged file): recover safely
+		// by disabling only the proxy endpoints that still point at goob.
+		cmds = proxyDisableOwnedCmds(current)
+	}
+	ok := true
+	for _, command := range cmds {
+		if err := exec.Command(command[0], command[1:]...).Run(); err != nil {
+			ok = false
 		}
+	}
+	if ok && found && loadErr == nil {
+		_ = removeProxySnapshot()
 	}
 }
