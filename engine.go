@@ -163,6 +163,7 @@ func (e *Engine) run(force bool) {
 		close(e.done)
 	}()
 	e.b.Cleanup()
+	e.logf("%s", dnsReport())
 	base := probe(nil)
 	e.baseOK = countOK(base)
 	e.logf("Без обхода открывается %d из %d. %s", countOK(base), len(base), describeFails(base))
@@ -331,15 +332,6 @@ func (e *Engine) choose(cached string) (Strategy, []Check, bool) {
 	return best, bestR.checks, false
 }
 
-func newClient(proxy *url.URL, timeout time.Duration) *http.Client {
-	tr := &http.Transport{DisableKeepAlives: true}
-	if proxy != nil {
-		tr.Proxy = http.ProxyURL(proxy)
-	}
-	return &http.Client{Transport: tr, Timeout: timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-}
-
 func probe(proxy *url.URL) []Check {
 	client := newClient(proxy, 6*time.Second)
 	checks := make([]Check, len(targets)+1)
@@ -402,10 +394,13 @@ func classify(err error) string {
 		return "обрыв EOF"
 	case strings.Contains(m, "refused"):
 		return "порт закрыт"
-	case strings.Contains(m, "no such host"), strings.Contains(m, "lookup"):
+	case strings.Contains(m, "DNS:"), strings.Contains(m, "no such host"), strings.Contains(m, "lookup"):
 		return "DNS"
 	case strings.Contains(m, "tls"), strings.Contains(m, "certificate"):
 		return "ошибка TLS"
+	}
+	if i := strings.LastIndex(m, ": "); i >= 0 {
+		m = m[i+2:]
 	}
 	if len(m) > 50 {
 		m = m[len(m)-50:]

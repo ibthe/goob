@@ -197,7 +197,12 @@ func (winBackend) Cleanup() {
 
 type macBackend struct{}
 
-const macPort = "1080"
+const (
+	macPort  = "1080" // порт ciadpi
+	macFront = "1079" // порт нашего SOCKS с DoH, его видят приложения
+)
+
+var front *frontServer
 
 // На macOS byedpi не умеет fake/md5sig/ttl (эти режимы собираются только под Linux и Windows),
 // поэтому перебираем комбинации split, oob, disoob, disorder и tlsrec.
@@ -292,16 +297,27 @@ func runNet(cmds [][]string) error {
 }
 
 func (macBackend) Enable() error {
+	if front == nil {
+		f, err := startFront("127.0.0.1:"+macFront, "127.0.0.1:"+macPort)
+		if err != nil {
+			return err
+		}
+		front = f
+	}
 	var cmds [][]string
 	for _, s := range macServices() {
 		cmds = append(cmds,
-			[]string{"networksetup", "-setsocksfirewallproxy", s, "127.0.0.1", macPort},
+			[]string{"networksetup", "-setsocksfirewallproxy", s, "127.0.0.1", macFront},
 			[]string{"networksetup", "-setsocksfirewallproxystate", s, "on"})
 	}
 	return runNet(cmds)
 }
 
 func (macBackend) Disable() {
+	if front != nil {
+		front.stop()
+		front = nil
+	}
 	var cmds [][]string
 	for _, s := range macServices() {
 		cmds = append(cmds, []string{"networksetup", "-setsocksfirewallproxystate", s, "off"})
@@ -316,7 +332,7 @@ func (macBackend) Cleanup() {
 	for _, s := range macServices() {
 		out, _ := exec.Command("networksetup", "-getsocksfirewallproxy", s).Output()
 		t := string(out)
-		if strings.Contains(t, "Enabled: Yes") && strings.Contains(t, "Server: 127.0.0.1") && strings.Contains(t, "Port: "+macPort) {
+		if strings.Contains(t, "Enabled: Yes") && strings.Contains(t, "Server: 127.0.0.1") && (strings.Contains(t, "Port: "+macFront) || strings.Contains(t, "Port: "+macPort)) {
 			cmds = append(cmds, []string{"networksetup", "-setsocksfirewallproxystate", s, "off"})
 		}
 	}
