@@ -34,9 +34,14 @@ jobs:
           go mod verify
 
       - name: Prepare
+        env:
+          BYEDPI_COMMIT: 97bdf6b4735ae0d004bed76aee4af0372cd55ab7
         run: |
           go version
-          git clone --depth 1 https://github.com/hufrea/byedpi
+          git init byedpi
+          git -C byedpi remote add origin https://github.com/hufrea/byedpi.git
+          git -C byedpi fetch --depth 1 origin "$BYEDPI_COMMIT"
+          git -C byedpi checkout --detach FETCH_HEAD
           mkdir icon.iconset
           for s in 16 32 128 256 512; do
             sips -z $s $s icon.png --out icon.iconset/icon_${s}x${s}.png
