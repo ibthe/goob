@@ -111,7 +111,7 @@ func (winBackend) Start(s Strategy, _ int) (*exec.Cmd, *url.URL, error) {
 // как только процесс запущен.
 func (winBackend) Enable() error { return nil }
 
-func (winBackend) Disable() {}
+func (winBackend) Disable() error { return nil }
 
 // Recheck проверяет, что winws всё ещё работает. Если драйвер не загрузился
 // или процесс убит антивирусом, стратегия на самом деле не действует.
