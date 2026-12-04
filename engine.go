@@ -300,6 +300,20 @@ func (e *Engine) run(force bool) {
 				Message: "Обход не применяется: " + err.Error()})
 			return
 		}
+		// On macOS the system is configured with an HTTP proxy. Switch the
+		// final probe from ciadpi's private SOCKS port to the user-facing front
+		// listener, so "Работает" proves the same protocol apps actually use.
+		if addr := e.b.ProxyAddr(); addr != "" {
+			systemProxy, parseErr := url.Parse("http://" + addr)
+			if parseErr != nil {
+				kill(cmd)
+				e.b.Disable()
+				e.set(State{Phase: PhaseError, Checks: checks,
+					Message: "Не удалось проверить системный прокси: " + parseErr.Error()})
+				return
+			}
+			proxy = systemProxy
+		}
 
 		// Перепроверяем на только что запущенном движке: choose() проверял
 		// его копию в другом слоте, и «Работает» на мёртвом процессе - худший
