@@ -167,8 +167,19 @@ func main() {
 		btn.Disable()
 		btn.SetText("Выключаю…")
 		go func() {
-			eng.Stop()
+			err := eng.Stop()
 			fyne.Do(func() {
+				if err != nil {
+					dialog.ShowError(err, w)
+					if eng.NeedsCleanup() {
+						btn.SetText("Повторить восстановление")
+					} else {
+						btn.SetText("Попробовать снова")
+					}
+					btn.SetIcon(theme.ViewRefreshIcon())
+					btn.Enable()
+					return
+				}
 				btn.SetText("Включить")
 				btn.SetIcon(theme.MediaPlayIcon())
 				btn.Enable()
@@ -179,7 +190,7 @@ func main() {
 		if isBusy() {
 			return
 		}
-		if eng.Running() {
+		if eng.Running() || eng.NeedsCleanup() {
 			stop()
 			return
 		}
@@ -189,7 +200,10 @@ func main() {
 
 	quit := func() {
 		go func() {
-			eng.Stop()
+			if err := eng.Stop(); err != nil {
+				fyne.Do(func() { dialog.ShowError(err, w) })
+				return
+			}
 			closeLog()
 			fyne.Do(a.Quit)
 		}()
@@ -207,7 +221,9 @@ func main() {
 			return
 		}
 		label := "Включить"
-		if s.Phase == PhaseOn || s.Phase == PhaseSearching {
+		if eng.NeedsCleanup() {
+			label = "Восстановить прокси"
+		} else if s.Phase == PhaseOn || s.Phase == PhaseSearching {
 			label = "Выключить"
 		}
 		desk.SetSystemTrayMenu(fyne.NewMenu("goob",
@@ -258,7 +274,11 @@ func main() {
 			detail.SetText(msg)
 		case PhaseError:
 			title.Text, title.Color = "Не удалось", colRed
-			btn.SetText("Попробовать снова")
+			if eng.NeedsCleanup() {
+				btn.SetText("Повторить восстановление")
+			} else {
+				btn.SetText("Попробовать снова")
+			}
 			btn.SetIcon(theme.ViewRefreshIcon())
 			btn.Enable()
 			progress.Hide()
@@ -322,7 +342,15 @@ func main() {
 		setBusy(true)
 		rescan.Disable()
 		go func() {
-			eng.Stop()
+			err := eng.Stop()
+			if err != nil {
+				setBusy(false)
+				fyne.Do(func() {
+					rescan.Enable()
+					dialog.ShowError(err, w)
+				})
+				return
+			}
 			start(true)
 			setBusy(false)
 			fyne.Do(rescan.Enable)
