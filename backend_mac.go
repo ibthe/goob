@@ -309,10 +309,14 @@ func disableMacProxies() {
 	// Если снимка нет (первый запуск новой версии после старой), выключаем
 	// только прокси, указывающий на наш порт, и не трогаем чужие настройки.
 	if st == nil {
+		// После аварийного завершения снимка в памяти уже нет. Выключаем
+		// только те виды прокси, которые всё ещё указывают на goob.
 		var cmds [][]string
-		for _, s := range macServices() {
-			if pointsToUs(getProxy("socksfirewall", s)) {
-				cmds = append(cmds, []string{"networksetup", "-setsocksfirewallproxystate", s, "off"})
+		for _, service := range macServices() {
+			for _, kind := range proxyKinds {
+				if pointsToUs(getProxy(kind, service)) {
+					cmds = append(cmds, []string{"networksetup", "-set" + kind + "proxystate", service, "off"})
+				}
 			}
 		}
 		_ = runNet(cmds)
@@ -334,13 +338,19 @@ func (macBackend) Recheck() error {
 		return errors.New("локальный прокси goob не отвечает на " + macHost + ":" + macFront)
 	}
 	var bad []string
-	for _, s := range macServices() {
-		if !pointsToUs(getProxy("socksfirewall", s)) {
-			bad = append(bad, s)
+	for _, service := range macServices() {
+		state := proxyState{
+			service: service,
+			socks:   getProxy("socksfirewall", service),
+			web:     getProxy("web", service),
+			secure:  getProxy("secureweb", service),
+		}
+		for _, kind := range missingProxyKinds(state) {
+			bad = append(bad, service+" ("+kind+")")
 		}
 	}
 	if len(bad) > 0 {
-		return errors.New("системный прокси не включён для: " + strings.Join(bad, ", "))
+		return errors.New("системный прокси goob включён не полностью: " + strings.Join(bad, ", "))
 	}
 	return nil
 }
@@ -350,9 +360,11 @@ func (macBackend) Recheck() error {
 // спрашиваем - cleanup вызывается в том числе при выходе из программы.
 func (macBackend) Cleanup() {
 	killAll()
-	for _, s := range macServices() {
-		if pointsToUs(getProxy("socksfirewall", s)) {
-			_ = exec.Command("networksetup", "-setsocksfirewallproxystate", s, "off").Run()
+	for _, service := range macServices() {
+		for _, kind := range proxyKinds {
+			if pointsToUs(getProxy(kind, service)) {
+				_ = exec.Command("networksetup", "-set"+kind+"proxystate", service, "off").Run()
+			}
 		}
 	}
 }
