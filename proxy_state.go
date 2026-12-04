@@ -53,6 +53,22 @@ func pointsToUs(t proxyTuple) bool {
 	return t.enabled && t.server == macHost && (t.port == macFront || t.port == macPort)
 }
 
+// missingProxyKinds returns the system proxy types that are not currently
+// routed through goob. Recheck and crash cleanup share this exact predicate.
+func missingProxyKinds(s proxyState) []string {
+	var missing []string
+	if !pointsToUs(s.socks) {
+		missing = append(missing, "SOCKS")
+	}
+	if !pointsToUs(s.web) {
+		missing = append(missing, "HTTP")
+	}
+	if !pointsToUs(s.secure) {
+		missing = append(missing, "HTTPS")
+	}
+	return missing
+}
+
 // proxyCmds собирает команды networksetup, которые включают goob как прокси
 // (wantOn) или возвращают настройки к снимку (wantOn == false).
 func proxyCmds(st []proxyState, wantOn bool) [][]string {
