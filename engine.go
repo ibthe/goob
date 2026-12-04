@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
 	"errors"
@@ -568,7 +569,11 @@ func checkTarget(client *http.Client, t target) error {
 // gateway health check; a valid 101 + Sec-WebSocket-Accept proves the endpoint
 // accepts the WebSocket handshake.
 func checkWebSocket(client *http.Client, rawURL string) error {
-	const key = "Z29vYi1jaGVjay1ub25jZQ==" // base64 of a fixed 16-byte nonce
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return fmt.Errorf("не удалось создать WebSocket nonce: %w", err)
+	}
+	key := base64.StdEncoding.EncodeToString(nonce[:])
 	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
