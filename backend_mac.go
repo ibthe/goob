@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -21,7 +22,37 @@ type macBackend struct{}
 var (
 	frontMu sync.Mutex
 	front   *frontServer
+
+	activePortMu sync.RWMutex
+	activePort   = macPort
 )
+
+// reserveLocalPort asks the kernel for an unused loopback port. The listener is
+// released immediately before ciadpi binds it; Start retries if another process
+// wins that small race.
+func reserveLocalPort() (string, error) {
+	ln, err := net.Listen("tcp", net.JoinHostPort(macHost, "0"))
+	if err != nil {
+		return "", err
+	}
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	if err := ln.Close(); err != nil {
+		return "", err
+	}
+	return port, nil
+}
+
+func setActivePort(port string) {
+	activePortMu.Lock()
+	activePort = port
+	activePortMu.Unlock()
+}
+
+func getActivePort() string {
+	activePortMu.RLock()
+	defer activePortMu.RUnlock()
+	return activePort
+}
 
 func (macBackend) Name() string { return "byedpi (ciadpi)" }
 
@@ -67,14 +98,33 @@ func (macBackend) Start(s Strategy, slot int) (*exec.Cmd, *url.URL, error) {
 	if _, err := os.Stat(exe); err != nil {
 		return nil, nil, errors.New("не найден ciadpi внутри приложения: переустановите goob")
 	}
-	port := strconv.Itoa(1080 + slot)
-	args := append([]string{"-i", macHost, "-p", port}, s.Args...)
-	cmd := exec.Command(exe, args...)
-	if err := startChecked(cmd, "ciadpi"); err != nil {
-		return nil, nil, err
+	// Не привязываемся к фиксированным 1080–1083: эти порты могут быть
+	// заняты старым ciadpi после аварийного завершения или другой программой.
+	// Для каждого параллельного слота резервируем отдельный свободный порт.
+	var lastErr error
+	for attempt := 0; attempt < 12; attempt++ {
+		port, err := reserveLocalPort()
+		if err != nil {
+			return nil, nil, fmt.Errorf("не удалось выбрать свободный локальный порт: %w", err)
+		}
+		args := append([]string{"-i", macHost, "-p", port}, s.Args...)
+		cmd := exec.Command(exe, args...)
+		if err := startChecked(cmd, "ciadpi"); err != nil {
+			lastErr = err
+			if strings.Contains(strings.ToLower(err.Error()), "address already in use") {
+				continue
+			}
+			return nil, nil, err
+		}
+		if slot == 0 {
+			// Финальный запуск тоже идёт через slot 0. Enable направит
+			// локальный фронтенд именно на порт этого процесса.
+			setActivePort(port)
+		}
+		u, _ := url.Parse("socks5://" + net.JoinHostPort(macHost, port))
+		return cmd, u, nil
 	}
-	u, _ := url.Parse("socks5://" + macHost + ":" + port)
-	return cmd, u, nil
+	return nil, nil, fmt.Errorf("не удалось запустить ciadpi: все выбранные локальные порты заняты (последняя ошибка: %v)", lastErr)
 }
 
 func macServices() []string {
@@ -160,7 +210,7 @@ var (
 func enableMacProxies() error {
 	frontMu.Lock()
 	if front == nil {
-		f, err := startFront(macHost+":"+macFront, macHost+":"+macPort)
+		f, err := startFront(macHost+":"+macFront, net.JoinHostPort(macHost, getActivePort()))
 		if err != nil {
 			frontMu.Unlock()
 			return fmt.Errorf("не удалось открыть %s:%s: %v", macHost, macFront, err)
