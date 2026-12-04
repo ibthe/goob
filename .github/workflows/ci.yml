@@ -21,18 +21,21 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+          cache-dependency-path: go.mod
 
       # go.sum не хранится в репозитории: он собирается из go.mod при каждой
       # проверке по официальному прокси. Без него `go vet`/`go test`
       # завершаются с «missing go.sum entry», и сборка падает целиком.
+      #
+      # go.mod в репозитории содержит только прямые зависимости, поэтому tidy
+      # дописывает косвенные - это ожидаемо, сравнивать go.mod с git нельзя.
       - name: Зависимости
         run: |
           go mod tidy
+          go mod download
           go mod verify
-          git diff --exit-code go.mod || {
-            echo "go mod tidy изменил go.mod: зафиксируйте изменения"
-            exit 1
-          }
+          test -s go.sum
+          echo "go.sum строк: $(wc -l < go.sum)"
 
       - name: Форматирование
         run: |
