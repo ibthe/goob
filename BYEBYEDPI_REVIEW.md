@@ -38,7 +38,7 @@ Adapted into goob:
 - Reduced macOS strategy concurrency from four processes to two. This is a compromise: fewer simultaneous ciadpi instances reduce network contention and test cross-talk while retaining some parallelism.
 - The macOS launcher now requests an available loopback port dynamically, retries a bind collision, and confirms that the child actually opened the port before considering it started.
 
-The current strategy builder has 47 existing candidates and now appends a curated set of 13 distinct profiles inspired by the source catalogue; duplicate argument sequences are skipped. Split offsets in the imported repeated-split candidate are kept in ascending order, as required by the upstream option documentation. The app now runs two candidate processes concurrently rather than four, reducing test cross-talk on one network connection.
+The current strategy builder has 47 existing candidates and now appends a curated set of 13 distinct profiles inspired by the source catalogue; duplicate argument sequences are skipped. Split offsets in the imported repeated-split candidate are ordered by their resolved byte positions, not by the literal numbers: `+s` adds the parsed SNI start offset, so `4` precedes `3+s` in that candidate. This follows upstream `gen_offset()` and its ascending-position requirement. The app now runs two candidate processes concurrently rather than four, reducing test cross-talk on one network connection.
 
 The new profiles are not claimed to be universally effective. A DPI strategy is network- and provider-dependent; the live probe remains the authority.
 
