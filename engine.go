@@ -547,8 +547,6 @@ func checkTarget(client *http.Client, t target) error {
 // accepts the WebSocket handshake.
 func checkWebSocket(client *http.Client, rawURL string) error {
 	const key = "Z29vYi1jaGVjay1ub25jZQ==" // base64 of a fixed 16-byte nonce
-	const guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-
 	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
