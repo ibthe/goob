@@ -235,11 +235,11 @@ API; it has **not** been run on Windows or macOS from this environment.
 
 | # | Item | State |
 |---|---|---|
-| C1 | macOS HTTP/HTTPS proxy + SOCKS hint in UI | fixed (`proxy_state.go`, `backend_mac.go`, `gui.go`) |
+| C1 | macOS HTTP/HTTPS proxy + SOCKS hint in UI | fixed: HTTP CONNECT + absolute-form forward proxy share the front listener; final probe uses the system HTTP proxy (`netutil.go`, `engine.go`) |
 | C2 | `PhaseOn` only after re-probe of the real start | fixed (`engine.go`) |
 | C3 | Discord ports `19294-19344,50000-50099` | fixed (`backend_win.go`) |
 | C4 | deterministic `zapret-winws/` copy + file assertions | fixed (`build-windows.yml`) |
-| C5 | proxy snapshot/restore, no blind `…state off` | fixed (`backend_mac.go`, `proxy_state.go`) |
+| C5 | proxy snapshot/restore, no blind `…state off` | fixed: durable user-private snapshot and restore only settings still pointing to goob after crash/quit (`backend_mac.go`, `proxy_state.go`) |
 | C6 | only own PIDs killed (`taskkill -IM` / `pkill` gone) | fixed (`backend.go`, `backend_*.go`) |
 | C7 | bounded `Stop()`, cleanup never prompts for a password | fixed (`engine.go`, `backend_mac.go`) |
 | H1 | HTTP status + marker checks | fixed (`engine.go`) |
@@ -270,3 +270,25 @@ Not done here, intentionally: the GUI has not been launched on a real Windows
 or macOS host; `go.sum` is produced once by the new `deps` workflow (the
 sandbox has no access to `proxy.golang.org`); notarisation and a Linux backend
 (`nfqws`) remain open items from §6.17/§6.19.
+
+
+## 9. Follow-up: macOS front proxy protocol verification
+
+A second-pass review found that the initial HTTP/HTTPS settings change was incomplete:
+`networksetup` pointed HTTP and secure-web proxy settings at `127.0.0.1:1079`,
+but the front listener originally accepted only SOCKS5. The listener now detects
+SOCKS5 vs HTTP, supports HTTP CONNECT for HTTPS and absolute-form requests for
+plain HTTP, bounds the request headers, strips proxy-only credentials/headers,
+and resolves the destination through the existing DoH + ciadpi path.
+
+The final post-start health check now uses `http://127.0.0.1:1079`, matching the
+protocol configured in macOS Network settings. Candidate strategy evaluation
+still probes each ciadpi SOCKS listener directly so the strategy search remains
+isolated from system proxy configuration.
+
+The pre-goob macOS proxy snapshot is now written atomically with user-only
+permissions under the application config directory. Normal shutdown and next
+startup after a crash restore only proxy types that still point at goob; manual
+proxy changes made while goob was active are not overwritten. This snapshot
+records enable state, server and port; authenticated proxy credentials are not
+captured by `networksetup -get*proxy` and cannot be restored by this mechanism.
