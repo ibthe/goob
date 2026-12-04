@@ -282,6 +282,32 @@ func TestPointsToUs(t *testing.T) {
 	}
 }
 
+func TestMissingProxyKinds(t *testing.T) {
+	allOn := proxyState{
+		service: "Wi-Fi",
+		socks:   proxyTuple{enabled: true, server: macHost, port: macFront},
+		web:     proxyTuple{enabled: true, server: macHost, port: macFront},
+		secure:  proxyTuple{enabled: true, server: macHost, port: macFront},
+	}
+	if got := missingProxyKinds(allOn); len(got) != 0 {
+		t.Fatalf("все прокси включены, missingProxyKinds = %v", got)
+	}
+
+	partial := allOn
+	partial.web = proxyTuple{}
+	partial.secure = proxyTuple{}
+	got := missingProxyKinds(partial)
+	if strings.Join(got, ",") != "HTTP,HTTPS" {
+		t.Fatalf("при включённом только SOCKS ожидалось HTTP,HTTPS; получено %v", got)
+	}
+
+	none := proxyState{service: "Wi-Fi"}
+	got = missingProxyKinds(none)
+	if strings.Join(got, ",") != "SOCKS,HTTP,HTTPS" {
+		t.Fatalf("без прокси ожидались все три типа; получено %v", got)
+	}
+}
+
 func TestProxyCmdsRestoresPreviousState(t *testing.T) {
 	st := []proxyState{{
 		service: "Wi-Fi",
