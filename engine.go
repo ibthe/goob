@@ -546,7 +546,7 @@ func checkTarget(client *http.Client, t target) error {
 // gateway health check; a valid 101 + Sec-WebSocket-Accept proves the endpoint
 // accepts the WebSocket handshake.
 func checkWebSocket(client *http.Client, rawURL string) error {
-	const key = "Z29vYi1jaGVjay1ub25jZTEyMw==" // base64 of a fixed 16-byte nonce
+	const key = "Z29vYi1jaGVjay1ub25jZQ==" // base64 of a fixed 16-byte nonce
 	const guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
@@ -571,12 +571,17 @@ func checkWebSocket(client *http.Client, rawURL string) error {
 		!hasHeaderToken(resp.Header.Get("Connection"), "upgrade") {
 		return errors.New("неверные заголовки WebSocket")
 	}
-	sum := sha1.Sum([]byte(key + guid))
-	want := base64.StdEncoding.EncodeToString(sum[:])
+	want := websocketAccept(key)
 	if resp.Header.Get("Sec-WebSocket-Accept") != want {
 		return errors.New("неверный Sec-WebSocket-Accept")
 	}
 	return nil
+}
+
+func websocketAccept(key string) string {
+	const guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	sum := sha1.Sum([]byte(key + guid))
+	return base64.StdEncoding.EncodeToString(sum[:])
 }
 
 func hasHeaderToken(value, want string) bool {
