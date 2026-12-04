@@ -10,14 +10,14 @@ This review distinguishes Android-only functionality from material that can be a
 
 ### 1. Broader service-domain coverage
 
-The archive separates test domains into YouTube, GoogleVideo, Discord, Telegram, social, Cloudflare and general lists. This is a useful diagnostic model: a single homepage is not a complete proxy-health check.
+The archive contains eight domain lists: YouTube (13 entries), GoogleVideo (19), Discord (21), Telegram (52), social (16), Cloudflare (4), general (6) and Türkiye-specific sites (8). This is a useful diagnostic model: a single homepage is not a complete proxy-health check.
 
 Adapted into goob:
 - Added `webk.telegram.org` as a separate optional Telegram Web endpoint, alongside `web.telegram.org`.
 - Kept the existing live GoogleVideo redirector test, which obtains a current `*.googlevideo.com` host instead of relying only on a static host list.
 - Kept service results separate rather than treating every domain from a long list as a separate mandatory service.
 
-Not copied wholesale: many entries are mirrors, auxiliary CDNs, deprecated aliases or endpoints with no useful root resource. Testing all of them for every strategy would multiply requests and can make provider throttling and transient failures look like DPI failures.
+Not copied wholesale: many entries are mirrors, auxiliary CDNs, deprecated aliases or endpoints with no useful root resource. The archive's `SiteCheckUtils.kt` runs domain checks concurrently (default request limit 20) with configurable retries/timeouts; applying that full matrix to every candidate strategy would multiply traffic substantially and can make provider throttling and transient failures look like DPI failures. We chose a smaller service-level set and a specific Telegram Web fallback instead.
 
 ### 2. Correct protocol-level checks
 
@@ -38,6 +38,8 @@ Adapted into goob:
 - Reduced macOS strategy concurrency from four processes to two. This is a compromise: fewer simultaneous ciadpi instances reduce network contention and test cross-talk while retaining some parallelism.
 - The macOS launcher now requests an available loopback port dynamically, retries a bind collision, and confirms that the child actually opened the port before considering it started.
 
+The current strategy builder has 47 existing candidates and now appends a curated set of 13 distinct profiles inspired by the source catalogue; duplicate argument sequences are skipped. Split offsets in the imported repeated-split candidate are kept in ascending order, as required by the upstream option documentation. The app now runs two candidate processes concurrently rather than four, reducing test cross-talk on one network connection.
+
 The new profiles are not claimed to be universally effective. A DPI strategy is network- and provider-dependent; the live probe remains the authority.
 
 ## What was deliberately not transplanted
@@ -50,7 +52,23 @@ The new profiles are not claimed to be universally effective. A DPI strategy is 
 | Android VPN service, JNI lifecycle, Android preferences and `hev-socks5-tunnel` | These rely on Android platform APIs and a different traffic-routing architecture. |
 | All 60 strategy lines verbatim | Several depend on compile-time or platform-specific flags, and some legacy option values do not match the current upstream help text. The macOS build must be validated against the ciadpi binary it actually ships. |
 
-The upstream current `main.c` documents the compile-time guards and option availability. The upstream Makefile does not define `FAKE_SUPPORT` by default. The macOS build in goob uses that Makefile without adding the missing define. This is why fake-packet and Linux-only profiles were excluded.
+The upstream current `main.c` documents the compile-time guards and option availability. The upstream Makefile does not define `FAKE_SUPPORT` by default. The macOS build in goob uses that Makefile without adding the missing define. This is why fake-packet and Linux-only profiles were excluded. The macOS workflow is pinned to upstream ciadpi commit `97bdf6b4735ae0d004bed76aee4af0372cd55ab7` so the shipped parser and strategy assumptions do not silently drift with `main`.
+
+The archive's `TestService.kt` runs strategies sequentially, saves results to an atomic JSON file and records whether the prior run was interrupted. goob already has a single automatic selection loop plus a rotated diagnostic log, so a second independent user-facing strategy-test service was not copied; the valuable parts (bounded choices, clear failures and crash diagnostics) were adapted into the existing engine.
+
+
+
+## Additional fixes found during integration (goob audit)
+
+These are not copied from the Android source; they were found by following how the current macOS backend actually routes traffic.
+
+1. **Protocol mismatch fixed.** `networksetup` sets HTTP and HTTPS system proxies to `127.0.0.1:1079`. The original front listener accepted only SOCKS5, so programs using the system HTTP proxy sent HTTP CONNECT to a SOCKS-only server. The listener now detects SOCKS5 vs HTTP, supports HTTP CONNECT for HTTPS, and rewrites absolute-form HTTP requests to origin-form before forwarding.
+2. **The final health probe follows the user route.** During candidate selection the engine still tests each private ciadpi SOCKS port. After enabling the chosen strategy, health checks and the video speed probe switch to the user-facing HTTP proxy at `127.0.0.1:1079`. A green state therefore checks the same HTTP proxy protocol configured in macOS Network settings, not only the internal SOCKS listener.
+3. **Port collision protection.** ciadpi now gets a dynamically selected loopback port, retries bind collisions, and must actually accept a local connection before it is considered started. The front SOCKS/HTTP listener remains on its documented fixed port.
+4. **Crash-safe proxy restoration.** The pre-goob SOCKS/HTTP/HTTPS server/port/enabled state is written atomically in a user-private config file. Quit and next-start cleanup restore only proxy types that still point at goob. If the user manually changes one type while goob is running, that type is not overwritten. `networksetup` does not expose stored authenticated-proxy passwords through the queried settings, so those credentials cannot be guaranteed by this snapshot mechanism.
+5. **Real target checks.** YouTube images tolerate only the known CDN case (HTTP 404 with an `image/*` content type); other 404s remain failures. Discord Gateway now requires a valid WebSocket upgrade and a matching `Sec-WebSocket-Accept` value. The GoogleVideo probe rejects non-success HTTP statuses from both its redirector and the selected `*.googlevideo.com` host.
+
+Regression tests were added for the HTTP forward-proxy route, HTTPS CONNECT tunnelling, buffered CONNECT payloads, persisted proxy snapshots, and ownership-safe restoration.
 
 ## Validation still required on hardware
 
