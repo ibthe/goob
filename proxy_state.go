@@ -82,10 +82,10 @@ type persistedProxyTuple struct {
 }
 
 type persistedProxyState struct {
-	Service string               `json:"service"`
-	Socks   persistedProxyTuple  `json:"socks"`
-	Web     persistedProxyTuple  `json:"web"`
-	Secure  persistedProxyTuple  `json:"secure"`
+	Service string              `json:"service"`
+	Socks   persistedProxyTuple `json:"socks"`
+	Web     persistedProxyTuple `json:"web"`
+	Secure  persistedProxyTuple `json:"secure"`
 }
 
 func toPersistedTuple(t proxyTuple) persistedProxyTuple {
@@ -248,7 +248,7 @@ func proxyDisableOwnedCmds(current []proxyState) [][]string {
 	var cmds [][]string
 	for _, state := range current {
 		for _, item := range []struct {
-			kind string
+			kind  string
 			proxy proxyTuple
 		}{
 			{"socksfirewall", state.socks},
