@@ -305,6 +305,16 @@ func (e *Engine) run(force bool) {
 		close(e.done)
 	}()
 	e.b.Cleanup()
+	// Cleanup is deliberately non-interactive for crash recovery. If macOS
+	// still has a stale proxy after that best-effort pass, run the normal
+	// restoration path now (which can request administrator permission)
+	// before probing the network or claiming that no bypass is needed.
+	if err := e.b.Disable(); err != nil {
+		disableErr = err
+		e.set(State{Phase: PhaseError,
+			Message: "Не удалось восстановить прежние настройки системного прокси: " + err.Error()})
+		return
+	}
 	e.logf("Версия %s, движок: %s", version, e.b.Name())
 
 	base := probe(nil)
