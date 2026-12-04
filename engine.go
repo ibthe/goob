@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha1"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -48,17 +50,24 @@ type target struct {
 	// Marker, если задан, должен присутствовать в теле ответа. Нужен, чтобы
 	// страница-заглушка провайдера не считалась успехом.
 	Marker string
+	// NotFoundContentType разрешает только ожидаемый HTTP 404, если сервер
+	// вернул указанный Content-Type. Это нужно, например, для корня i.ytimg.com:
+	// CDN отвечает 404 image/jpeg, хотя TLS и сам CDN доступны.
+	NotFoundContentType string
+	// WebSocket проверяет полноценный HTTP Upgrade, а не GET корня gateway-хоста.
+	WebSocket bool
 }
 
 var targets = []target{
-	{"YouTube", "https://www.youtube.com", true, ""},
-	{"YouTube (картинки)", "https://i.ytimg.com", false, ""},
-	{"Discord", "https://discord.com", false, ""},
-	{"Discord (gateway)", "https://gateway.discord.gg", true, ""},
-	{"Telegram Web", "https://web.telegram.org", false, ""},
-	{"Instagram", "https://www.instagram.com", false, ""},
-	{"Facebook", "https://www.facebook.com", false, ""},
-	{"X (Twitter)", "https://x.com", false, ""},
+	{"YouTube", "https://www.youtube.com", true, "", "", false},
+	{"YouTube (картинки)", "https://i.ytimg.com", false, "", "image/", false},
+	{"Discord", "https://discord.com", false, "", "", false},
+	{"Discord (gateway)", "https://gateway.discord.gg/?v=10&encoding=json", true, "", "", true},
+	{"Telegram Web", "https://web.telegram.org", false, "", "", false},
+	{"Telegram Web (запасной)", "https://webk.telegram.org", false, "", "", false},
+	{"Instagram", "https://www.instagram.com", false, "", "", false},
+	{"Facebook", "https://www.facebook.com", false, "", "", false},
+	{"X (Twitter)", "https://x.com", false, "", "", false},
 }
 
 type Engine struct {
@@ -481,7 +490,12 @@ func probeWith(client *http.Client) []Check {
 		wg.Add(1)
 		go func(i int, t target) {
 			defer wg.Done()
-			err := checkTarget(client, t)
+			var err error
+			if t.WebSocket {
+				err = checkWebSocket(client, t.URL)
+			} else {
+				err = checkTarget(client, t)
+			}
 			checks[i] = Check{Name: t.Label, OK: err == nil, Err: classify(err), Critical: t.Critical}
 		}(i, t)
 	}
@@ -511,6 +525,10 @@ func checkTarget(client *http.Client, t target) error {
 	defer resp.Body.Close()
 	// Заглушки провайдера и «заблокировано» отдают 403/451 или редирект на
 	// страницу-предупреждение. Раньше любой ответ считался успехом.
+	if resp.StatusCode == http.StatusNotFound && t.NotFoundContentType != "" &&
+		strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), strings.ToLower(t.NotFoundContentType)) {
+		return nil
+	}
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
@@ -521,6 +539,53 @@ func checkTarget(client *http.Client, t target) error {
 		}
 	}
 	return nil
+}
+
+// checkWebSocket performs the protocol upgrade used by Discord Gateway.
+// A plain GET / on gateway.discord.gg legitimately returns 404 and is not a
+// gateway health check; a valid 101 + Sec-WebSocket-Accept proves the endpoint
+// accepts the WebSocket handshake.
+func checkWebSocket(client *http.Client, rawURL string) error {
+	const key = "Z29vYi1jaGVjay1ub25jZTEyMw==" // base64 of a fixed 16-byte nonce
+	const guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Sec-WebSocket-Version", "13")
+	req.Header.Set("Sec-WebSocket-Key", key)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		return fmt.Errorf("HTTP %d (WebSocket upgrade не принят)", resp.StatusCode)
+	}
+	if !strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") ||
+		!hasHeaderToken(resp.Header.Get("Connection"), "upgrade") {
+		return errors.New("неверные заголовки WebSocket")
+	}
+	sum := sha1.Sum([]byte(key + guid))
+	want := base64.StdEncoding.EncodeToString(sum[:])
+	if resp.Header.Get("Sec-WebSocket-Accept") != want {
+		return errors.New("неверный Sec-WebSocket-Accept")
+	}
+	return nil
+}
+
+func hasHeaderToken(value, want string) bool {
+	for _, token := range strings.Split(value, ",") {
+		if strings.EqualFold(strings.TrimSpace(token), want) {
+			return true
+		}
+	}
+	return false
 }
 
 // classify переводит ошибку соединения в понятную причину.
