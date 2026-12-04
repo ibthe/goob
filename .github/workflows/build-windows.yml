@@ -58,34 +58,46 @@ jobs:
           # Раньше здесь был find по всему бандлу: в нём лежит шесть
           # WinDivert64.sys, включая arm64, и три WinDivert.dll, поэтому
           # в amd64-архив мог попасть драйвер другой архитектуры.
-          # Берём только готовый каталог zapret-winws.
+          # Теперь: движок - строго из zapret-winws, payload-ы - из
+          # blockcheck/zapret/files/fake (в zapret-winws/files лежит только
+          # QUIC, а стратегиям нужен ещё tls_clienthello).
           git clone --depth 1 "$ZAPRET_BUNDLE" bundle
-          SRC=bundle/zapret-winws
+          ENGINE=bundle/zapret-winws
+          FAKE=bundle/blockcheck/zapret/files/fake
+
+          copy() { # copy <src> <dst-name>
+            test -f "$1" || { echo "нет файла: $1"; exit 1; }
+            cp "$1" "dist/goob/$2"
+          }
           for f in winws.exe WinDivert.dll WinDivert64.sys cygwin1.dll; do
-            test -f "$SRC/$f" || { echo "нет $SRC/$f"; exit 1; }
-            cp "$SRC/$f" dist/goob/
+            copy "$ENGINE/$f" "$f"
           done
-          mkdir -p dist/goob/files
-          cp "$SRC"/files/*.bin dist/goob/files/
-          # payload-ы, на которые ссылаются стратегии
-          for f in quic_initial_www_google_com.bin tls_clienthello_www_google_com.bin; do
-            test -f "dist/goob/files/$f" || { echo "нет payload $f"; exit 1; }
+
+          # {bin} в стратегиях указывает на папку с goob.exe, поэтому
+          # payload-ы кладём рядом с ним.
+          for f in tls_clienthello_www_google_com.bin \
+                   quic_initial_www_google_com.bin \
+                   stun.bin discord-ip-discovery-with-port.bin; do
+            copy "$FAKE/$f" "$f"
           done
-          echo "--- dist/goob ---"; ls -la dist/goob dist/goob/files
+
+          echo "--- dist/goob ---"; ls -la dist/goob
 
       - name: Проверить комплект
         shell: bash
         run: |
+          # Ровно то, на что ссылаются стратегии в backend_win.go.
           for f in goob.exe winws.exe WinDivert.dll WinDivert64.sys cygwin1.dll \
-                   files/quic_initial_www_google_com.bin files/tls_clienthello_www_google_com.bin; do
+                   tls_clienthello_www_google_com.bin quic_initial_www_google_com.bin \
+                   stun.bin discord-ip-discovery-with-port.bin; do
             test -f "dist/goob/$f" || { echo "в архиве нет $f"; exit 1; }
           done
-
-      - name: Лицензии в архив
-        shell: bash
-        run: |
-          cp LICENSE THIRD_PARTY_NOTICES.md dist/goob/
-          cp bundle/readme.md dist/goob/ZAPRET-README.md 2>/dev/null || true
+          # Ни один путь из стратегий не должен остаться без файла.
+          grep -rho '{bin}/[A-Za-z0-9_.-]*' backend_win.go | sed 's|{bin}/||' | sort -u |
+            while read -r f; do
+              test -f "dist/goob/$f" || { echo "стратегия ссылается на отсутствующий $f"; exit 1; }
+            done
+          echo "комплект полный"
 
       - name: Package
         shell: pwsh

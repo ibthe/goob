@@ -32,9 +32,17 @@ func (winBackend) Name() string { return "zapret (winws)" }
 
 func (winBackend) ProxyAddr() string { return "" }
 
-// winFiles - то, без чего winws не работает. Проверяется до запуска,
-// чтобы человек увидел понятную ошибку, а не код выхода драйвера.
-var winFiles = []string{"winws.exe", "WinDivert.dll", "WinDivert64.sys"}
+// winFiles - то, без чего winws не работает: сам движок, драйвер и payload-ы,
+// на которые ссылаются стратегии ({bin} = папка с goob.exe). winws падает при
+// загрузке отсутствующего файла, поэтому проверяем до запуска и говорим
+// по-человечески.
+var winFiles = []string{
+	"winws.exe", "WinDivert.dll", "WinDivert64.sys",
+	"tls_clienthello_www_google_com.bin",
+	"quic_initial_www_google_com.bin",
+	"stun.bin",
+	"discord-ip-discovery-with-port.bin",
+}
 
 func (winBackend) Strategies() []Strategy {
 	const (

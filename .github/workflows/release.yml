@@ -32,7 +32,8 @@ jobs:
 
             **Windows.** Распакуйте архив `goob-windows.zip` целиком и запустите
             `goob.exe` из папки `goob`. Рядом должны остаться `winws.exe`,
-            `WinDivert.dll`, `WinDivert64.sys`, `cygwin1.dll` и папка `files`.
+            `WinDivert.dll`, `WinDivert64.sys`, `cygwin1.dll` и четыре файла
+            `*.bin`.
 
             **macOS.** Распакуйте `goob-macos-arm64.zip` (Apple Silicon) или
             `goob-macos-amd64.zip` (Intel), положите `goob.app` в «Программы».

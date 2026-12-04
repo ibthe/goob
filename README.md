@@ -24,9 +24,14 @@ winws.exe
 WinDivert.dll
 WinDivert64.sys
 cygwin1.dll
-files\quic_initial_www_google_com.bin
-files\tls_clienthello_www_google_com.bin
+quic_initial_www_google_com.bin
+tls_clienthello_www_google_com.bin
+stun.bin
+discord-ip-discovery-with-port.bin
 ```
+
+Файлы `*.bin` — это поддельные пакеты для стратегий; они берутся из
+[zapret](https://github.com/bol-van/zapret) (`files/fake/`).
 
 Готовый архив уже содержит всё это. Не копируйте один `goob.exe` из архива:
 без драйвера и файлов движка он не заработает и скажет об этом.
