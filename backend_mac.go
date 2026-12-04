@@ -330,6 +330,11 @@ func disableMacProxies() {
 	}
 
 	current := snapshotProxies()
+	if len(current) == 0 {
+		// networksetup may be temporarily unavailable (e.g. network service
+		// enumeration failed). Keep the durable snapshot for the next retry.
+		return
+	}
 	var cmds [][]string
 	if st != nil {
 		cmds = proxyRestoreOwnedCmds(st, current)
