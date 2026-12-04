@@ -156,6 +156,95 @@ func serveTestSOCKS(c net.Conn) {
 	<-done
 }
 
+func TestSOCKSFrontRoundTrip(t *testing.T) {
+	origin, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer origin.Close()
+
+	serverDone := make(chan error, 1)
+	go func() {
+		conn, err := origin.Accept()
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		request := make([]byte, 4)
+		if _, err := io.ReadFull(conn, request); err != nil {
+			serverDone <- err
+			return
+		}
+		if string(request) != "ping" {
+			serverDone <- fmt.Errorf("origin got %q, want ping", request)
+			return
+		}
+		_, err = conn.Write([]byte("pong"))
+		serverDone <- err
+	}()
+
+	front, err := startFront("127.0.0.1:0", startTestSOCKS(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer front.stop()
+
+	client, err := net.DialTimeout("tcp", front.ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+
+	if _, err := client.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var methodReply [2]byte
+	if _, err := io.ReadFull(client, methodReply[:]); err != nil {
+		t.Fatal(err)
+	}
+	if methodReply != [2]byte{5, 0} {
+		t.Fatalf("SOCKS method reply = %v, want [5 0]", methodReply)
+	}
+
+	host, portText, err := net.SplitHostPort(origin.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := net.ParseIP(host).To4()
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := []byte{5, 1, 0, 1, ip[0], ip[1], ip[2], ip[3], byte(port >> 8), byte(port)}
+	if _, err := client.Write(request); err != nil {
+		t.Fatal(err)
+	}
+	var connectReply [10]byte
+	if _, err := io.ReadFull(client, connectReply[:]); err != nil {
+		t.Fatal(err)
+	}
+	if connectReply[0] != 5 || connectReply[1] != 0 {
+		t.Fatalf("SOCKS connect reply = %v, want success", connectReply)
+	}
+
+	if _, err := client.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	response := make([]byte, 4)
+	if _, err := io.ReadFull(client, response); err != nil {
+		t.Fatal(err)
+	}
+	if string(response) != "pong" {
+		t.Fatalf("SOCKS tunnel returned %q, want pong", response)
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHTTPForwardProxyRoundTrip(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RequestURI() != "/hello?q=1" {
