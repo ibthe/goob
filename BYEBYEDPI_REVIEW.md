@@ -24,7 +24,7 @@ Not copied wholesale: many entries are mirrors, auxiliary CDNs, deprecated alias
 The source archive's `SiteCheckUtils.kt` counts a request as successful when the declared body length is absent or the body is fully read. It does not reject HTTP 403, 404 or 451 by status. This may produce false positives for block pages.
 
 goob keeps its stricter status validation and adds two narrow protocol-aware cases:
-- `i.ytimg.com` root may return HTTP 404 with an `image/*` content type. That is a normal CDN response and proves the CDN answered; a 404 with HTML is still rejected.
+- `i.ytimg.com` root may return HTTP 404 with `image/jpeg` and a real JPEG signature. That is a normal CDN response and proves the CDN answered; a 404 with HTML is still rejected.
 - Discord Gateway is checked with a real WebSocket HTTP Upgrade (101) and validated `Sec-WebSocket-Accept`, rather than treating a plain GET to the gateway root as a meaningful health check.
 
 The Gateway endpoint uses the documented Discord WebSocket URL shape: `wss://gateway.discord.gg/` with the version and encoding query parameters.
@@ -66,7 +66,7 @@ These are not copied from the Android source; they were found by following how t
 2. **The final health probe follows the user route.** During candidate selection the engine still tests each private ciadpi SOCKS port. After enabling the chosen strategy, health checks and the video speed probe switch to the user-facing HTTP proxy at `127.0.0.1:1079`. A green state therefore checks the same HTTP proxy protocol configured in macOS Network settings, not only the internal SOCKS listener.
 3. **Port collision protection.** ciadpi now gets a dynamically selected loopback port, retries bind collisions, and must actually accept a local connection before it is considered started. The front SOCKS/HTTP listener remains on its documented fixed port.
 4. **Crash-safe proxy restoration.** The pre-goob SOCKS/HTTP/HTTPS server/port/enabled state is written atomically in a user-private config file. Quit restores only proxy types that still point at goob. After a crash, cleanup attempts the same restore without opening an administrator prompt; if macOS rejects those commands, the snapshot remains on disk for the next normal retry. If the user manually changes one type while goob is running, that type is not overwritten. `networksetup` does not expose stored authenticated-proxy passwords through the queried settings, so those credentials cannot be guaranteed by this snapshot mechanism.
-5. **Real target checks.** YouTube images tolerate only the known CDN case (HTTP 404 with an `image/*` content type); other 404s remain failures. Discord Gateway now requires a valid WebSocket upgrade and a matching `Sec-WebSocket-Accept` value. The GoogleVideo probe rejects non-success HTTP statuses from both its redirector and the selected `*.googlevideo.com` host.
+5. **Real target checks.** YouTube images tolerate only the known CDN case (HTTP 404 with `image/jpeg` plus JPEG magic bytes); other 404s and fake image headers remain failures. Discord Gateway now requires a valid WebSocket upgrade and a matching `Sec-WebSocket-Accept` value. The GoogleVideo probe rejects non-success HTTP statuses from both its redirector and the selected `*.googlevideo.com` host.
 
 Regression tests were added for the HTTP forward-proxy route, HTTPS CONNECT tunnelling, buffered CONNECT payloads, persisted proxy snapshots, and ownership-safe restoration.
 
