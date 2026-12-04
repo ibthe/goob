@@ -644,8 +644,11 @@ func gvCheck(client *http.Client) error {
 	if err != nil {
 		return err
 	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("redirector HTTP %d", resp.StatusCode)
+	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	resp.Body.Close()
 	var host string
 	for _, f := range strings.Fields(string(body)) {
 		if strings.HasSuffix(f, ".googlevideo.com") {
@@ -662,7 +665,10 @@ func gvCheck(client *http.Client) error {
 	if err != nil {
 		return err
 	}
-	r2.Body.Close()
+	defer r2.Body.Close()
+	if r2.StatusCode < http.StatusOK || r2.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("googlevideo HTTP %d", r2.StatusCode)
+	}
 	return nil
 }
 
