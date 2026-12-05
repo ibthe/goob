@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+
+	"golang.org/x/sys/windows"
 )
 
 const taskName = "goob"
@@ -24,15 +26,17 @@ func setAutostart(on bool) error {
 		if err != nil {
 			return err
 		}
+		// Кавычки вокруг пути обязательны, если в нём есть пробелы;
+		// windows.EscapeArg делает это корректно.
+		tr := windows.EscapeArg(exe) + " --autostart"
 		c = exec.Command("schtasks", "/Create", "/TN", taskName,
-			"/TR", fmt.Sprintf(`"%s" --autostart`, exe),
-			"/SC", "ONLOGON", "/RL", "HIGHEST", "/F")
+			"/TR", tr, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F")
 	} else {
 		c = exec.Command("schtasks", "/Delete", "/TN", taskName, "/F")
 	}
 	hideWindow(c)
 	if out, err := c.CombinedOutput(); err != nil {
-		return fmt.Errorf("%v: %s", err, out)
+		return fmt.Errorf("%v: %s", err, truncate(string(out), 300))
 	}
 	return nil
 }

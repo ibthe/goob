@@ -1,0 +1,38 @@
+name: deps
+
+# go.sum в репозитории намеренно отсутствует исходно: он должен быть
+# сгенерирован один раз этим workflow (там есть доступ к proxy.golang.org),
+# после чего все сборки идут с -mod=readonly и проверяют контрольные суммы.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  gosum:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Generate go.sum
+        run: |
+          go mod tidy
+          go mod download
+          git diff --exit-code go.mod || true
+
+      - name: Commit go.sum
+        run: |
+          if [ -n "$(git status --porcelain go.sum go.mod)" ]; then
+            git config user.name  "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add go.sum go.mod
+            git commit -m "go: сгенерировать go.sum и зафиксировать зависимости"
+            git push
+          else
+            echo "go.sum уже актуален"
+          fi

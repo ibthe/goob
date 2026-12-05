@@ -6,4 +6,6 @@ import "errors"
 
 func autostartEnabled() bool { return false }
 
-func setAutostart(on bool) error { return errors.New("не поддерживается на этой системе") }
+func setAutostart(on bool) error {
+	return errors.New("не поддерживается на этой системе")
+}

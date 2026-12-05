@@ -1,6 +1,8 @@
 name: release
 
-# Создать релиз: git tag v0.1.0 && git push --tags
+# Единственный пайплайн релиза: git tag v0.2.0 && git push --tags
+# Раньше второй такой же жил в build.yml в корне репозитория и создавал
+# конкурирующий релиз с другим набором файлов.
 on:
   push:
     tags: ['v*']
@@ -17,10 +19,22 @@ jobs:
     needs: [windows, macos]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v6
         with:
           path: out
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
           files: out/*.zip
+          generate_release_notes: true
+          body: |
+            ## Установка
+
+            **Windows.** Распакуйте `goob-windows.zip` и запустите `goob.exe`.
+            Это один файл: движок zapret встроен в него.
+
+            **macOS.** Распакуйте `goob-macos-arm64.zip` (Apple Silicon) или
+            `goob-macos-amd64.zip` (Intel), положите `goob.app` в «Программы».
+
+            Сборка не нотаризована Apple. Если система пишет, что приложение
+            повреждено: `xattr -cr /Applications/goob.app`.

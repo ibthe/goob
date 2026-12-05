@@ -3,56 +3,117 @@ name: build-windows
 on:
   push:
     branches: [main, master]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
   workflow_call:
 
+permissions:
+  contents: read
+
+env:
+  # Версия движка фиксируется тегом бандла, чтобы сборка была повторяемой.
+  ZAPRET_BUNDLE: https://github.com/bol-van/zapret-win-bundle.git
+
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   windows:
+    needs: ci
     runs-on: windows-latest
     env:
       CGO_ENABLED: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - name: Remove stale files from old versions
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.mod
+
+      - name: Зависимости
         shell: bash
         run: |
-          # main.go остался от первой (консольной) версии и конфликтует с gui.go
-          rm -f main.go
+          go mod tidy
+          go mod verify
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version: 'stable'
+      - name: Подготовить движок для встраивания
+        shell: bash
+        run: |
+          # Движок кладётся в engine/ и встраивается в goob.exe (go:embed),
+          # поэтому goob.exe работает как один файл. Берём строго из
+          # zapret-winws: в бандле шесть WinDivert64.sys (в том числе arm64) и
+          # несколько winws.exe, поиск по всему дереву даёт случайный набор.
+          git clone --depth 1 "$ZAPRET_BUNDLE" bundle
+          ENGINE=bundle/zapret-winws
+          FAKE=bundle/blockcheck/zapret/files/fake
+          mkdir -p engine
 
-      - name: Build goob.exe
+          copy() { # copy <src> <имя в engine/>
+            test -f "$1" || { echo "нет файла: $1"; exit 1; }
+            cp "$1" "engine/$2"
+          }
+          for f in winws.exe WinDivert.dll WinDivert64.sys cygwin1.dll; do
+            copy "$ENGINE/$f" "$f"
+          done
+          # {bin} в стратегиях указывает на папку движка.
+          for f in tls_clienthello_www_google_com.bin \
+                   quic_initial_www_google_com.bin \
+                   stun.bin discord-ip-discovery-with-port.bin; do
+            copy "$FAKE/$f" "$f"
+          done
+          # Тексты лицензий распространяются вместе с движком.
+          cp LICENSE THIRD_PARTY_NOTICES.md engine/
+
+          echo "--- engine ---"; ls -la engine
+
+      - name: Проверить комплект движка
+        shell: bash
+        run: |
+          # Ровно то, что goob требует в backend_win.go (winFiles).
+          for f in winws.exe WinDivert.dll WinDivert64.sys cygwin1.dll \
+                   tls_clienthello_www_google_com.bin quic_initial_www_google_com.bin \
+                   stun.bin discord-ip-discovery-with-port.bin; do
+            test -f "engine/$f" || { echo "в engine/ нет $f"; exit 1; }
+          done
+          # Ни один путь из стратегий не должен остаться без файла.
+          grep -rho '{bin}/[A-Za-z0-9_.-]*' backend_win.go | sed 's|{bin}/||' | sort -u |
+            while read -r f; do
+              test -f "engine/$f" || { echo "стратегия ссылается на отсутствующий $f"; exit 1; }
+            done
+          echo "комплект полный"
+
+      - name: Build goob.exe (с движком внутри)
         shell: bash
         run: |
           go version
           gcc --version | head -1
-          go mod tidy
-          # иконка exe: ресурсный файл .syso подхватывается go build автоматически
           go install github.com/akavel/rsrc@v0.10.2
-          export PATH="$PATH:$(cygpath "$(go env GOPATH)")/bin"
+          export PATH="$PATH:$(go env GOPATH)/bin"
           rsrc -arch amd64 -ico icon.ico -o rsrc_windows_amd64.syso
           mkdir -p dist/goob
-          go build -ldflags "-H=windowsgui -s -w" -o dist/goob/goob.exe .
+          go build -trimpath \
+            -ldflags "-H=windowsgui -s -w -X main.version=${GITHUB_REF_NAME}" \
+            -o dist/goob/goob.exe .
+          cp LICENSE THIRD_PARTY_NOTICES.md dist/goob/
 
-      - name: Fetch winws (zapret)
+      - name: Проверить, что движок действительно внутри
         shell: bash
         run: |
-          git clone --depth 1 https://github.com/bol-van/zapret-win-bundle
-          find zapret-win-bundle \( -iname 'winws.exe' -o -iname 'WinDivert*' -o -iname 'cygwin1.dll' -o -iname '*.bin' \) -type f | while read -r f; do
-            cp "$f" dist/goob/
-          done
-          echo "--- dist/goob ---"; ls -la dist/goob
-          test -f dist/goob/winws.exe || { echo "winws.exe not found in zapret-win-bundle"; find zapret-win-bundle -maxdepth 3 | head -80; exit 1; }
+          exe=$(stat -c%s dist/goob/goob.exe)
+          eng=$(cat engine/winws.exe engine/WinDivert.dll engine/WinDivert64.sys engine/cygwin1.dll | wc -c)
+          echo "goob.exe: $exe байт, движок: $eng байт"
+          test "$exe" -gt "$eng" || { echo "goob.exe меньше движка: он не встроился"; exit 1; }
+          # Имена встроенных файлов видны в бинарнике.
+          grep -qa "WinDivert64.sys" dist/goob/goob.exe || { echo "WinDivert64.sys не найден внутри goob.exe"; exit 1; }
+          grep -qa "cygwin1.dll" dist/goob/goob.exe || { echo "cygwin1.dll не найден внутри goob.exe"; exit 1; }
 
       - name: Package
         shell: pwsh
-        run: Compress-Archive -Path dist/goob -DestinationPath goob-windows.zip
+        run: Compress-Archive -Path dist/goob/* -DestinationPath goob-windows.zip
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: goob-windows
           path: goob-windows.zip

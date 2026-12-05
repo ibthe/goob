@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"image/color"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,26 +30,53 @@ var (
 )
 
 func main() {
+	// goob работает только там, где есть движок: иначе он молча собирается,
+	// но при первом запуске дёргает чужие команды (так было на Linux).
+	if platformBackend().Name() == "нет" {
+		notifyStartupError("goob сейчас работает только на Windows и macOS")
+		return
+	}
 	autostart := false
 	for _, a := range os.Args[1:] {
 		if a == "--autostart" {
 			autostart = true
 		}
 	}
-	ensureAdmin() // Windows: перезапуск с правами администратора
+	// Без прав администратора WinDivert не загрузится: показываем причину,
+	// а не «winws завершился сразу» через полминуты подбора.
+	if !ensureAdmin() {
+		notifyStartupError("goob нужны права администратора: без них обход блокировок не работает.\n" +
+			"Запустите программу ещё раз и разрешите запрос контроля учётных записей.")
+		return
+	}
+	if release, err := acquireInstance(); err == errAlreadyRunning {
+		notifyStartupError("goob уже запущен. Откройте окно из значка в трее.")
+		return
+	} else {
+		defer release()
+	}
+
+	openLog()
+	defer closeLog()
 
 	a := app.NewWithID("io.github.goob")
 	icon := fyne.NewStaticResource("icon.png", iconPNG)
 	a.SetIcon(icon)
 	w := a.NewWindow("goob")
-	w.Resize(fyne.NewSize(460, 660))
+	w.Resize(fyne.NewSize(480, 680))
 
 	eng := NewEngine(newBackend())
 	prefs := a.Preferences()
 	applyPrefs := func() {
 		eng.SpeedURL = strings.TrimSpace(prefs.String("speedURL"))
 		eng.Custom = strings.TrimSpace(prefs.String("customArgs"))
+		if v, err := strconv.ParseFloat(strings.TrimSpace(prefs.String("minSpeed")), 64); err == nil && v > 0 {
+			eng.MinSpeed = v
+		} else {
+			eng.MinSpeed = 500
+		}
 	}
+	applyPrefs()
 
 	// ---- Верхняя часть: статус и главная кнопка ----
 	title := canvas.NewText("Выключено", colGray)
@@ -60,11 +88,14 @@ func main() {
 		fyne.TextAlignCenter, fyne.TextStyle{})
 	detail.Wrapping = fyne.TextWrapWord
 
+	progress := widget.NewProgressBar()
+	progress.Hide()
+
 	btn := widget.NewButtonWithIcon("Включить", theme.MediaPlayIcon(), nil)
 	btn.Importance = widget.HighImportance
 
 	// ---- Сервисы ----
-	services := container.NewGridWithColumns(2, widget.NewLabel("Пока нет данных"))
+	services := container.NewVBox(widget.NewLabel("Пока нет данных"))
 	setChecks := func(cs []Check) {
 		if len(cs) == 0 {
 			return
@@ -72,7 +103,11 @@ func main() {
 		objs := make([]fyne.CanvasObject, 0, len(cs))
 		for _, c := range cs {
 			text := "✓  " + c.Name
-			if !c.OK {
+			switch {
+			case c.OK:
+			case c.Skipped:
+				text = "·  " + c.Name + " (не проверено)"
+			default:
 				text = "✗  " + c.Name + " (" + c.Err + ")"
 			}
 			l := widget.NewLabel(text)
@@ -86,37 +121,90 @@ func main() {
 	// ---- Журнал ----
 	var logMu sync.Mutex
 	var lines []string
-	logEntry := widget.NewMultiLineEntry()
-	logEntry.Wrapping = fyne.TextWrapWord
-	logEntry.Disable()
+	logView := widget.NewLabel("")
+	logView.Wrapping = fyne.TextWrapWord
+	logScroll := container.NewVScroll(logView)
+	logScroll.SetMinSize(fyne.NewSize(400, 220))
 	eng.OnLog = func(s string) {
+		line := stamp() + s
+		logger.write(line)
 		logMu.Lock()
-		lines = append(lines, time.Now().Format("15:04:05  ")+s)
-		if len(lines) > 200 {
-			lines = lines[len(lines)-200:]
+		lines = append(lines, line)
+		if len(lines) > logKeepLines {
+			lines = lines[len(lines)-logKeepLines:]
 		}
 		text := strings.Join(lines, "\n")
 		logMu.Unlock()
-		fyne.Do(func() { logEntry.SetText(text) })
+		fyne.Do(func() {
+			logView.SetText(text)
+			logScroll.ScrollToBottom()
+		})
 	}
-	logBox := container.NewGridWrap(fyne.NewSize(420, 200), logEntry)
 
 	// ---- Действия ----
+	var (
+		busyMu sync.Mutex
+		busy   bool
+	)
+	setBusy := func(b bool) {
+		busyMu.Lock()
+		busy = b
+		busyMu.Unlock()
+	}
+	isBusy := func() bool {
+		busyMu.Lock()
+		defer busyMu.Unlock()
+		return busy
+	}
+
+	// start и stop - единственные места, откуда движок запускается и
+	// останавливается, поэтому пункт в трее и кнопка ведут себя одинаково.
+	start := func(force bool) {
+		applyPrefs()
+		eng.Start(force)
+	}
+	stop := func() {
+		btn.Disable()
+		btn.SetText("Выключаю…")
+		go func() {
+			err := eng.Stop()
+			fyne.Do(func() {
+				if err != nil {
+					dialog.ShowError(err, w)
+					if eng.NeedsCleanup() {
+						btn.SetText("Повторить восстановление")
+					} else {
+						btn.SetText("Попробовать снова")
+					}
+					btn.SetIcon(theme.ViewRefreshIcon())
+					btn.Enable()
+					return
+				}
+				btn.SetText("Включить")
+				btn.SetIcon(theme.MediaPlayIcon())
+				btn.Enable()
+			})
+		}()
+	}
 	toggle := func() {
-		if eng.Running() {
-			btn.Disable()
-			btn.SetText("Выключаю…")
-			go eng.Stop()
+		if isBusy() {
 			return
 		}
-		applyPrefs()
-		eng.Start(false)
+		if eng.Running() || eng.NeedsCleanup() {
+			stop()
+			return
+		}
+		start(false)
 	}
 	btn.OnTapped = toggle
 
 	quit := func() {
 		go func() {
-			eng.Stop()
+			if err := eng.Stop(); err != nil {
+				fyne.Do(func() { dialog.ShowError(err, w) })
+				return
+			}
+			closeLog()
 			fyne.Do(a.Quit)
 		}()
 	}
@@ -127,14 +215,15 @@ func main() {
 	if d, ok := a.(desktop.App); ok {
 		desk = d
 		hasTray = true
-		desk.SetSystemTrayIcon(icon)
 	}
 	refreshTray := func(s State) {
 		if !hasTray {
 			return
 		}
 		label := "Включить"
-		if s.Phase == PhaseOn || s.Phase == PhaseSearching {
+		if eng.NeedsCleanup() {
+			label = "Восстановить прокси"
+		} else if s.Phase == PhaseOn || s.Phase == PhaseSearching {
 			label = "Выключить"
 		}
 		desk.SetSystemTrayMenu(fyne.NewMenu("goob",
@@ -153,28 +242,46 @@ func main() {
 			btn.SetText("Включить")
 			btn.SetIcon(theme.MediaPlayIcon())
 			btn.Enable()
-			detail.SetText("Нажмите «Включить», и goob сам подберёт обход блокировок")
+			progress.Hide()
+			if s.Message != "" {
+				detail.SetText(s.Message)
+			} else {
+				detail.SetText("Нажмите «Включить», и goob сам подберёт обход блокировок")
+			}
 		case PhaseSearching:
 			title.Text, title.Color = "Подбор…", colOrange
 			btn.SetText("Остановить")
 			btn.SetIcon(theme.MediaStopIcon())
 			btn.Enable()
+			progress.SetValue(s.Progress)
+			progress.Show()
 			detail.SetText(s.Message)
 		case PhaseOn:
 			title.Text, title.Color = "Работает", colGreen
 			btn.SetText("Выключить")
 			btn.SetIcon(theme.MediaStopIcon())
 			btn.Enable()
+			progress.Hide()
 			msg := s.Message
 			if s.Speed > 0 {
-				msg += "\nСкорость видео: " + itoa(int(s.Speed)) + " КБ/с"
+				msg += "\nСкорость видео: " + strconv.Itoa(int(s.Speed)) + " КБ/с"
+			}
+			// Приложения, которые не смотрят настройки системного прокси,
+			// работают только когда им укажешь адрес вручную.
+			if addr := eng.ProxyAddr(); addr != "" {
+				msg += "\nSOCKS5 для отдельных программ: " + addr
 			}
 			detail.SetText(msg)
 		case PhaseError:
 			title.Text, title.Color = "Не удалось", colRed
-			btn.SetText("Попробовать снова")
+			if eng.NeedsCleanup() {
+				btn.SetText("Повторить восстановление")
+			} else {
+				btn.SetText("Попробовать снова")
+			}
 			btn.SetIcon(theme.ViewRefreshIcon())
 			btn.Enable()
+			progress.Hide()
 			detail.SetText(s.Message)
 		}
 		title.Refresh()
@@ -211,6 +318,14 @@ func main() {
 		"найдите запрос videoplayback и вставьте его адрес. Ссылка временная.")
 	speedHelp.Wrapping = fyne.TextWrapWord
 
+	minEntry := widget.NewEntry()
+	minEntry.SetPlaceHolder("500")
+	minEntry.SetText(prefs.String("minSpeed"))
+	minEntry.OnChanged = func(s string) { prefs.SetString("minSpeed", s) }
+	minHelp := widget.NewLabel("Минимальная скорость видео, КБ/с. Стратегия, которая открывает сайты, " +
+		"но не тянет видео, рабочей не считается. По умолчанию 500.")
+	minHelp.Wrapping = fyne.TextWrapWord
+
 	customEntry := widget.NewEntry()
 	customEntry.SetPlaceHolder("например: --oob 1+s --split 3+s")
 	customEntry.SetText(prefs.String("customArgs"))
@@ -219,23 +334,53 @@ func main() {
 		"Если знаете рабочие параметры для вашего провайдера, укажите их: они проверяются первыми.")
 	customHelp.Wrapping = fyne.TextWrapWord
 
-	rescan := widget.NewButtonWithIcon("Подобрать стратегию заново", theme.ViewRefreshIcon(), func() {
+	var rescan *widget.Button
+	rescan = widget.NewButtonWithIcon("Подобрать стратегию заново", theme.ViewRefreshIcon(), func() {
+		if isBusy() {
+			return
+		}
+		setBusy(true)
+		rescan.Disable()
 		go func() {
-			eng.Stop()
-			applyPrefs()
-			eng.Start(true)
+			err := eng.Stop()
+			if err != nil {
+				setBusy(false)
+				fyne.Do(func() {
+					rescan.Enable()
+					dialog.ShowError(err, w)
+				})
+				return
+			}
+			start(true)
+			setBusy(false)
+			fyne.Do(rescan.Enable)
 		}()
 	})
 
+	copyLog := widget.NewButtonWithIcon("Скопировать журнал", theme.ContentCopyIcon(), func() {
+		text := tailLog(logKeepLines)
+		if strings.TrimSpace(text) == "" {
+			logMu.Lock()
+			text = strings.Join(lines, "\n")
+			logMu.Unlock()
+		}
+		a.Clipboard().SetContent(text)
+		dialog.ShowInformation("Журнал", "Последние строки журнала скопированы в буфер обмена.", w)
+	})
+
 	settings := widget.NewAccordion(
-		widget.NewAccordionItem("Настройки", container.NewVBox(auto, customEntry, customHelp, speedEntry, speedHelp, rescan)),
-		widget.NewAccordionItem("Журнал", logBox),
+		widget.NewAccordionItem("Настройки", container.NewVBox(
+			auto, customEntry, customHelp,
+			container.NewVBox(widget.NewLabel("Минимальная скорость, КБ/с"), minEntry, minHelp),
+			speedEntry, speedHelp, rescan)),
+		widget.NewAccordionItem("Журнал", container.NewVBox(copyLog, logScroll)),
 	)
 
 	content := container.NewVBox(
 		container.NewPadded(title),
 		detail,
 		container.NewPadded(btn),
+		progress,
 		widget.NewSeparator(),
 		widget.NewLabelWithStyle("Доступность сервисов", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		services,
@@ -252,36 +397,20 @@ func main() {
 		}
 	})
 
+	// Значок ставится после меню: на macOS иконка создаётся вместе с меню,
+	// и обратный порядок оставлял трей без картинки.
 	refreshTray(State{})
+	if hasTray {
+		desk.SetSystemTrayIcon(icon)
+		desk.SetSystemTrayWindow(w)
+	}
+	w.Show()
 	if autostart {
-		w.Show()
 		go func() {
 			time.Sleep(400 * time.Millisecond)
 			fyne.Do(w.Hide)
-			applyPrefs()
-			eng.Start(false)
+			start(false)
 		}()
-	} else {
-		w.Show()
 	}
 	a.Run()
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	var b []byte
-	for n > 0 {
-		b = append([]byte{byte('0' + n%10)}, b...)
-		n /= 10
-	}
-	if neg {
-		b = append([]byte{'-'}, b...)
-	}
-	return string(b)
 }

@@ -3,13 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,54 +26,130 @@ type backend interface {
 	Start(s Strategy, slot int) (*exec.Cmd, *url.URL, error)
 	Parallel() int // сколько стратегий можно проверять одновременно
 	Enable() error
-	Disable()
-	Cleanup() // убрать хвосты после аварийного завершения прошлого запуска
+	Disable() error
+	// Recheck проверяет, что обход действительно применён к трафику пользователя.
+	Recheck() error
+	// Cleanup убирает только наши хвосты от прошлого запуска goob.
+	Cleanup()
+	// ProxyAddr - адрес, который видит пользователь ("" если прокси не нужен).
+	ProxyAddr() string
+	Name() string
 }
 
 func newBackend() backend {
-	if runtime.GOOS == "windows" {
-		return winBackend{}
-	}
-	return macBackend{}
+	return platformBackend()
 }
 
-// waiters: канал завершения для каждого запущенного процесса.
-var waiters sync.Map // *exec.Cmd -> chan struct{}
+// ---------- процессы ----------
 
-func track(cmd *exec.Cmd) <-chan error {
-	ch := make(chan error, 1)
-	done := make(chan struct{})
-	waiters.Store(cmd, done)
+// proc следит за одним дочерним процессом. Дочерние процессы запускаются
+// только через startChecked, поэтому мы всегда знаем, кого именно гасить:
+// чужие winws/ciadpi (установленный zapret, чужая копия byedpi) не трогаем.
+type proc struct {
+	cmd  *exec.Cmd
+	done chan struct{}
+	err  error
+}
+
+var live = struct {
+	sync.Mutex
+	m map[*exec.Cmd]*proc
+}{m: map[*exec.Cmd]*proc{}}
+
+func track(cmd *exec.Cmd) *proc {
+	p := &proc{cmd: cmd, done: make(chan struct{})}
+	live.Lock()
+	live.m[cmd] = p
+	live.Unlock()
 	go func() {
-		err := cmd.Wait()
-		close(done)
-		ch <- err
+		p.err = cmd.Wait()
+		close(p.done)
 	}()
-	return ch
+	return p
+}
+
+// alive сообщает, что процесс ещё работает.
+func (p *proc) alive() bool {
+	select {
+	case <-p.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func waitDone(cmd *exec.Cmd, d time.Duration) bool {
+	live.Lock()
+	p := live.m[cmd]
+	live.Unlock()
+	if p == nil {
+		return true
+	}
+	select {
+	case <-p.done:
+		return true
+	case <-time.After(d):
+		return false
+	}
 }
 
 // startChecked запускает процесс и, если он завершился сразу (неверные аргументы,
-// неподдерживаемая опция, нет прав), возвращает его вывод как ошибку.
+// неподдерживаемая опция, нет прав, драйвер не загрузился), возвращает его вывод
+// как ошибку. Вывод читается в отдельной горутине с ограничением размера.
 func startChecked(cmd *exec.Cmd, who string) error {
-	var out bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &out
+	var (
+		mu  sync.Mutex
+		out bytes.Buffer
+	)
+	w := &boundedWriter{limit: 8 << 10, dst: &out, mu: &mu}
+	cmd.Stdout, cmd.Stderr = w, w
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	exited := track(cmd)
+	p := track(cmd)
+	// Даём процессу либо упасть, либо подтвердить, что он жив.
 	select {
-	case err := <-exited:
+	case <-p.done:
+		mu.Lock()
 		msg := strings.TrimSpace(out.String())
-		if msg == "" && err != nil {
-			msg = err.Error()
+		mu.Unlock()
+		if msg == "" {
+			if p.err != nil {
+				msg = p.err.Error()
+			} else {
+				msg = "процесс завершился"
+			}
 		}
-		if len(msg) > 300 {
-			msg = msg[:300]
-		}
-		return fmt.Errorf("%s завершился сразу: %s", who, msg)
-	case <-time.After(400 * time.Millisecond):
-		return nil
+		return fmt.Errorf("%s завершился сразу: %s", who, truncate(msg, 300))
+	case <-time.After(700 * time.Millisecond):
 	}
+	return nil
+}
+
+type boundedWriter struct {
+	limit int
+	dst   *bytes.Buffer
+	mu    *sync.Mutex
+}
+
+func (w *boundedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if room := w.limit - w.dst.Len(); room > 0 {
+		if len(p) > room {
+			w.dst.Write(p[:room])
+		} else {
+			w.dst.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
 }
 
 func kill(cmd *exec.Cmd) {
@@ -82,19 +157,55 @@ func kill(cmd *exec.Cmd) {
 		return
 	}
 	cmd.Process.Kill()
-	if v, ok := waiters.Load(cmd); ok {
-		select {
-		case <-v.(chan struct{}):
-		case <-time.After(3 * time.Second):
-		}
-		waiters.Delete(cmd)
+	waitDone(cmd, 3*time.Second)
+	live.Lock()
+	delete(live.m, cmd)
+	live.Unlock()
+}
+
+// killAll гасит только процессы, запущенные этим экземпляром goob.
+func killAll() {
+	live.Lock()
+	cmds := make([]*exec.Cmd, 0, len(live.m))
+	for c := range live.m {
+		cmds = append(cmds, c)
+	}
+	live.Unlock()
+	for _, c := range cmds {
+		kill(c)
 	}
 }
 
+// ---------- пути ----------
+
 func binDir() string {
-	exe, _ := os.Executable()
+	if d := engineDir(); d != "" {
+		return d // Windows: встроенный движок, распакованный в LocalAppData
+	}
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		if wd, werr := os.Getwd(); werr == nil {
+			return wd
+		}
+		return "."
+	}
+	if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+		exe = resolved
+	}
 	return filepath.Dir(exe)
 }
+
+func configDir() (string, error) {
+	d, err := os.UserConfigDir()
+	if err != nil || d == "" {
+		return "", errors.New("не удалось определить папку настроек")
+	}
+	return filepath.Join(d, "goob"), nil
+}
+
+// shQuote экранирует аргумент для sh, чтобы он пережил «do shell script».
+// Нужно на macOS, отдаётся в runshell-слое и покрыто тестом.
+func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 func expand(args []string) []string {
 	out := make([]string, len(args))
@@ -104,237 +215,49 @@ func expand(args []string) []string {
 	return out
 }
 
+// ---------- кэш выбранной стратегии ----------
+
 func cachePath() string {
-	d, _ := os.UserConfigDir()
-	return filepath.Join(d, "goob", "cache.json")
+	d, err := configDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(d, "cache.json")
 }
 
 func loadCache() string {
-	data, err := os.ReadFile(cachePath())
+	p := cachePath()
+	if p == "" {
+		return ""
+	}
+	data, err := os.ReadFile(p)
 	if err != nil {
 		return ""
 	}
 	var m map[string]string
-	json.Unmarshal(data, &m)
+	if json.Unmarshal(data, &m) != nil {
+		return ""
+	}
 	return m["strategy"]
 }
 
 func saveCache(name string) {
-	os.MkdirAll(filepath.Dir(cachePath()), 0o755)
-	data, _ := json.Marshal(map[string]string{"strategy": name})
-	os.WriteFile(cachePath(), data, 0o644)
+	p := cachePath()
+	if p == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return
+	}
+	data, err := json.Marshal(map[string]string{"strategy": name})
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(p, data, 0o644)
 }
 
-// ---------- Windows: winws (zapret) через WinDivert ----------
-
-type winBackend struct{}
-
-// UDP: QUIC (YouTube и др.) и голос Discord/STUN. Применяется ко всем стратегиям.
-var winUDP = []string{
-	"--filter-udp=443", "--dpi-desync=fake", "--dpi-desync-repeats=6",
-	"--dpi-desync-fake-quic={bin}/quic_initial_www_google_com.bin", "--new",
-	"--filter-udp=50000-50100", "--filter-l7=discord,stun", "--dpi-desync=fake", "--dpi-desync-repeats=6", "--new",
-}
-
-func (winBackend) Strategies() []Strategy {
-	const (
-		tls    = "--dpi-desync-fake-tls={bin}/tls_clienthello_www_google_com.bin"
-		tlsMod = "--dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com"
-		pat    = "--dpi-desync-split-seqovl-pattern={bin}/tls_clienthello_www_google_com.bin"
-	)
-	t := func(name string, a ...string) Strategy {
-		return Strategy{name, append([]string{"--filter-tcp=80,443"}, a...)}
+func clearCache() {
+	if p := cachePath(); p != "" {
+		_ = os.Remove(p)
 	}
-	return []Strategy{
-		t("multidisorder+badseq", "--dpi-desync=fake,multidisorder", "--dpi-desync-split-pos=1,midsld", "--dpi-desync-fooling=badseq", tls),
-		t("multidisorder+badseq-inc", "--dpi-desync=fake,multidisorder", "--dpi-desync-split-pos=midsld", "--dpi-desync-fooling=badseq", "--dpi-desync-badseq-increment=2", tlsMod),
-		t("fakedsplit+ts", "--dpi-desync=fake,fakedsplit", "--dpi-desync-split-pos=1", "--dpi-desync-fooling=ts", tls),
-		t("fakedsplit+md5sig+mod", "--dpi-desync=fake,fakedsplit", "--dpi-desync-split-pos=1,midsld", "--dpi-desync-fooling=md5sig", tlsMod),
-		t("multisplit+seqovl681", "--dpi-desync=multisplit", "--dpi-desync-split-seqovl=681", "--dpi-desync-split-pos=1", pat),
-		t("multisplit+seqovl652", "--dpi-desync=multisplit", "--dpi-desync-split-seqovl=652", "--dpi-desync-split-pos=2", pat),
-		t("fake+multisplit+md5", "--dpi-desync=fake,multisplit", "--dpi-desync-split-pos=1,sniext+1", "--dpi-desync-fooling=md5sig", tls),
-		t("fake+multisplit+md5badseq", "--dpi-desync=fake,multisplit", "--dpi-desync-split-pos=2", "--dpi-desync-fooling=md5sig,badseq", tlsMod),
-		t("hostfakesplit+ts", "--dpi-desync=hostfakesplit", "--dpi-desync-hostfakesplit-mod=host=www.google.com", "--dpi-desync-fooling=ts"),
-		t("hostfakesplit+md5", "--dpi-desync=hostfakesplit", "--dpi-desync-hostfakesplit-mod=host=ya.ru", "--dpi-desync-fooling=md5sig"),
-		t("fake+split2+md5sig", "--dpi-desync=fake,split2", "--dpi-desync-fooling=md5sig", tls),
-		t("fake+autottl", "--dpi-desync=fake", "--dpi-desync-autottl=2", "--dpi-desync-repeats=6", tls),
-		t("fake+ttl4", "--dpi-desync=fake", "--dpi-desync-ttl=4", "--dpi-desync-repeats=6", tls),
-		t("fake+ttl6+split", "--dpi-desync=fake,split2", "--dpi-desync-ttl=6", tlsMod),
-		t("syndata+disorder2", "--dpi-desync=syndata,disorder2", "--dpi-desync-split-pos=1", "--dpi-desync-fooling=md5sig"),
-		t("disorder2+badseq", "--dpi-desync=disorder2", "--dpi-desync-split-pos=1", "--dpi-desync-fooling=badseq"),
-		t("split2 (простой)", "--dpi-desync=split2", "--dpi-desync-split-pos=2"),
-	}
-}
-
-func (winBackend) Parallel() int { return 1 } // WinDivert глобальный: одна стратегия за раз
-
-func (winBackend) Start(s Strategy, _ int) (*exec.Cmd, *url.URL, error) {
-	exe := filepath.Join(binDir(), "winws.exe")
-	if _, err := os.Stat(exe); err != nil {
-		return nil, nil, fmt.Errorf("не найден winws.exe рядом с программой")
-	}
-	args := []string{"--wf-tcp=80,443", "--wf-udp=443,50000-50100"}
-	args = append(args, winUDP...)
-	args = append(args, s.Args...)
-	cmd := exec.Command(exe, expand(args)...)
-	cmd.Dir = binDir()
-	hideWindow(cmd)
-	if err := startChecked(cmd, "winws"); err != nil {
-		return nil, nil, err
-	}
-	return cmd, nil, nil
-}
-
-func (winBackend) Enable() error { return nil }
-func (winBackend) Disable()      {}
-func (winBackend) Cleanup() {
-	c := exec.Command("taskkill", "/F", "/IM", "winws.exe")
-	hideWindow(c)
-	c.Run()
-}
-
-// ---------- macOS: byedpi (ciadpi) как локальный SOCKS5 + системный прокси ----------
-
-type macBackend struct{}
-
-const (
-	macPort  = "1080" // порт ciadpi
-	macFront = "1079" // порт нашего SOCKS с DoH, его видят приложения
-)
-
-var front *frontServer
-
-// На macOS byedpi не умеет fake/md5sig/ttl (эти режимы собираются только под Linux и Windows),
-// поэтому перебираем комбинации split, oob, disoob, disorder и tlsrec.
-func (macBackend) Strategies() []Strategy {
-	var out []Strategy
-	add := func(args ...string) {
-		out = append(out, Strategy{Name: strings.Join(args, " "), Args: args})
-	}
-	pairs := [][]string{
-		{"--oob", "1+s", "--split", "3+s"},
-		{"--oob", "1", "--split", "2"},
-		{"--split", "1", "--oob", "1"},
-		{"--split", "1+s", "--disorder", "3+s"},
-		{"--split", "1", "--disorder", "3+s"},
-		{"--split", "1+s", "--disoob", "3+s"},
-		{"--disoob", "1", "--split", "2"},
-	}
-	for _, tr := range [][]string{nil, {"--tlsrec", "3+s"}, {"--tlsrec", "1+s"}} {
-		for _, p := range pairs {
-			add(append(append([]string{}, p...), tr...)...)
-		}
-	}
-	for _, m := range []string{"--oob", "--disoob", "--disorder", "--split"} {
-		for _, pos := range []string{"1", "1+s", "3+s"} {
-			for _, tr := range [][]string{nil, {"--tlsrec", "1+s"}} {
-				add(append([]string{m, pos}, tr...)...)
-			}
-		}
-	}
-	add("--tlsrec", "1+s")
-	add("--tlsrec", "3+s")
-	return out
-}
-
-func (macBackend) Parallel() int { return 4 } // у каждого слота свой порт
-
-func (macBackend) Start(s Strategy, slot int) (*exec.Cmd, *url.URL, error) {
-	exe := filepath.Join(binDir(), "ciadpi")
-	if _, err := os.Stat(exe); err != nil {
-		return nil, nil, fmt.Errorf("не найден ciadpi внутри приложения")
-	}
-	port := strconv.Itoa(1080 + slot)
-	args := append([]string{"-i", "127.0.0.1", "-p", port}, s.Args...)
-	cmd := exec.Command(exe, args...)
-	if err := startChecked(cmd, "ciadpi"); err != nil {
-		return nil, nil, err
-	}
-	u, _ := url.Parse("socks5://127.0.0.1:" + port)
-	return cmd, u, nil
-}
-
-func macServices() []string {
-	out, _ := exec.Command("networksetup", "-listallnetworkservices").Output()
-	var res []string
-	for i, l := range strings.Split(string(out), "\n") {
-		l = strings.TrimSpace(l)
-		if i == 0 || l == "" || strings.HasPrefix(l, "*") {
-			continue
-		}
-		res = append(res, l)
-	}
-	return res
-}
-
-func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
-
-// runNet выполняет команды networksetup. Если без пароля не вышло, один раз
-// просит пароль администратора на весь пакет команд.
-func runNet(cmds [][]string) error {
-	failed := false
-	for _, c := range cmds {
-		if err := exec.Command(c[0], c[1:]...).Run(); err != nil {
-			failed = true
-			break
-		}
-	}
-	if !failed || len(cmds) == 0 {
-		return nil
-	}
-	var parts []string
-	for _, c := range cmds {
-		q := make([]string, len(c))
-		for i, a := range c {
-			q[i] = shQuote(a)
-		}
-		parts = append(parts, strings.Join(q, " "))
-	}
-	script := strings.Join(parts, "; ")
-	script = strings.ReplaceAll(script, `\`, `\\`)
-	script = strings.ReplaceAll(script, `"`, `\"`)
-	return exec.Command("osascript", "-e", `do shell script "`+script+`" with administrator privileges`).Run()
-}
-
-func (macBackend) Enable() error {
-	if front == nil {
-		f, err := startFront("127.0.0.1:"+macFront, "127.0.0.1:"+macPort)
-		if err != nil {
-			return err
-		}
-		front = f
-	}
-	var cmds [][]string
-	for _, s := range macServices() {
-		cmds = append(cmds,
-			[]string{"networksetup", "-setsocksfirewallproxy", s, "127.0.0.1", macFront},
-			[]string{"networksetup", "-setsocksfirewallproxystate", s, "on"})
-	}
-	return runNet(cmds)
-}
-
-func (macBackend) Disable() {
-	if front != nil {
-		front.stop()
-		front = nil
-	}
-	var cmds [][]string
-	for _, s := range macServices() {
-		cmds = append(cmds, []string{"networksetup", "-setsocksfirewallproxystate", s, "off"})
-	}
-	runNet(cmds)
-}
-
-// Cleanup выключает системный прокси только если он указывает на наш порт.
-func (macBackend) Cleanup() {
-	exec.Command("pkill", "-x", "ciadpi").Run()
-	var cmds [][]string
-	for _, s := range macServices() {
-		out, _ := exec.Command("networksetup", "-getsocksfirewallproxy", s).Output()
-		t := string(out)
-		if strings.Contains(t, "Enabled: Yes") && strings.Contains(t, "Server: 127.0.0.1") && (strings.Contains(t, "Port: "+macFront) || strings.Contains(t, "Port: "+macPort)) {
-			cmds = append(cmds, []string{"networksetup", "-setsocksfirewallproxystate", s, "off"})
-		}
-	}
-	runNet(cmds)
 }
